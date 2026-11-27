@@ -61,7 +61,7 @@ MAX_K = 4
 MAX_T = 8
 FLAGS = 128
 CE_PLAN_SLOTS = 4
-WATCHDOG_S = 180.0
+WATCHDOG_S = 90.0
 GUARD_S = 30.0
 ISSUE_WAIT_S = 240.0
 WAIT_VALUE_GEQ = 0x0
@@ -96,6 +96,7 @@ typedef unsigned long long CUdeviceptr;
 
 #define RING 512
 #define MAX_NL 128
+#define FLAGS 128
 #define MAX_R 16
 #define MAX_K 4
 #define MAX_T 8
@@ -142,8 +143,13 @@ typedef struct {
 typedef struct {
   int64_t id;
   uint64_t flag_host;
+  uint64_t ready_evt;
   uint32_t ce_epoch;
-  int32_t pad;
+  int32_t layer;
+  int32_t jit_epoch;
+  int32_t copied_slots;
+  int32_t o0;
+  int32_t o1;
   double t_issued;
 } wd_entry_t;
 
@@ -160,8 +166,9 @@ static pce_result_t ring_results[RING];
 static volatile int32_t ring_copied[RING];
 static int64_t submitted = 0;
 static int stopping = 0, running = 0, fake = 0;
-static double watchdog_s = 180.0;
+static double watchdog_s = 90.0;
 static double guard_s = 30.0;
+static uint32_t last_copy_epoch[FLAGS];
 
 static volatile int64_t taken_index = -1;
 static volatile double taken_at = 1e300;
@@ -199,8 +206,11 @@ static CUresult (*f_copy)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
 static CUresult (*f_write)(CUstream, CUdeviceptr, uint32_t, unsigned);
 static CUresult (*f_wait_value)(CUstream, CUdeviceptr, uint32_t, unsigned);
 static CUresult (*f_stream_create)(CUstream *, unsigned);
+static CUresult (*f_stream_create_prio)(CUstream *, unsigned, int);
+static CUresult (*f_prio_range)(int *, int *);
 static CUresult (*f_event_create)(CUevent *, unsigned);
 static CUresult (*f_event_record)(CUevent, CUstream);
+static CUresult (*f_stream_query)(CUstream);
 static CUresult (*f_error_string)(CUresult, const char **);
 
 static double now(void) {
@@ -247,6 +257,10 @@ static CUresult fake_wait_value(CUstream s, CUdeviceptr a, uint32_t v, unsigned 
 }
 static CUresult fake_record(CUevent e, CUstream s) {
   log_op(OP_RECORD, s, (uint64_t)e, 0, 0);
+  return 0;
+}
+static CUresult fake_stream_query(CUstream s) {
+  (void)s;
   return 0;
 }
 
@@ -312,11 +326,36 @@ static int run_job(const pce_job_t *j, pce_result_t *r) {
   if (j->mutation & MUT_DELAY) pause_us((long)j->delay_us);
   if (j->mutation & MUT_FAIL) return fail(999, "injected copy failure");
 
-  /* ULTRA-FAST PATH: 0 copies needed -> 0 CUDA driver calls, 0 SMs, ~10 ns! */
+  /* ULTRA-FAST PATH: 0 copies needed -> 0 CUDA driver calls, 0 SMs, ~10 ns!
+     MONOTONICITY GUARD: if an earlier GPU COPY on this layer has not yet landed its
+     stream-ordered flag write, never overwrite flag_host from CPU (which would let the
+     in-flight GPU write regress flag_host backwards and deadlock main_stream!). Instead
+     chain a stream-ordered flag write on streams[0] strictly after the pending copy! */
+  int f_idx = j->layer % FLAGS;
   if (copied_slots == 0) {
     r->copied_slots = 0;
     r->copies = 0;
     r->bytes = 0;
+    int pending_gpu_copy = 0;
+    if (!fake && last_copy_epoch[f_idx] != 0) {
+      uint32_t cur_f = __atomic_load_n((volatile uint32_t *)(uintptr_t)j->flag_host, __ATOMIC_ACQUIRE);
+      if ((int32_t)(cur_f - last_copy_epoch[f_idx]) < 0) pending_gpu_copy = 1;
+    }
+    if (pending_gpu_copy) {
+      if (!(j->mutation & MUT_NO_WRITE)) {
+        CHECK(f_write(streams[0], (CUdeviceptr)j->flag_dev, j->ce_epoch, 0), "fast-after-copy flag write");
+      }
+      last_copy_epoch[f_idx] = j->ce_epoch;
+      ring_copied[issuing_index % RING] = 1;
+      __atomic_store_n(&pce_issued, issuing_index + 1, __ATOMIC_RELEASE);
+      r->t_issued = now();
+      int64_t wt = __atomic_load_n(&wd_tail, __ATOMIC_RELAXED);
+      wd_ring[wt % WD_RING] = (wd_entry_t){
+          j->id, j->flag_host, j->ready_evt, j->ce_epoch, j->layer, j->jit_epoch, 0, -1, -1, r->t_issued};
+      __atomic_store_n(&wd_tail, wt + 1, __ATOMIC_RELEASE);
+      DBG("job %lld L%d FAST-CHAINED epoch=%u", (long long)j->id, j->layer, j->ce_epoch);
+      return 0;
+    }
     if (!(j->mutation & MUT_NO_WRITE)) {
       if (fake) log_op(OP_FAST_FLAG, 0, j->flag_host, j->ce_epoch, 0);
       __atomic_store_n((volatile uint32_t *)(uintptr_t)j->flag_host, j->ce_epoch, __ATOMIC_RELEASE);
@@ -403,6 +442,7 @@ static int run_job(const pce_job_t *j, pce_result_t *r) {
   if (!(j->mutation & MUT_NO_WRITE)) {
     CHECK(f_write(s_final, (CUdeviceptr)j->flag_dev, j->ce_epoch, 0), "flag write");
   }
+  last_copy_epoch[f_idx] = j->ce_epoch;
   r->copied_slots = copied_slots;
   r->t_issued = now();
   ring_copied[issuing_index % RING] = copied_slots;
@@ -410,7 +450,9 @@ static int run_job(const pce_job_t *j, pce_result_t *r) {
 
   /* Register in non-blocking watchdog ring checked by guard_loop. */
   int64_t wt = __atomic_load_n(&wd_tail, __ATOMIC_RELAXED);
-  wd_ring[wt % WD_RING] = (wd_entry_t){j->id, j->flag_host, j->ce_epoch, 0, r->t_issued};
+  wd_ring[wt % WD_RING] = (wd_entry_t){
+      j->id, j->flag_host, j->ready_evt, j->ce_epoch, j->layer, j->jit_epoch, copied_slots,
+      (g_k > 0 && nc[0]) ? owner[0] : -1, (g_k > 1 && nc[1]) ? owner[1] : -1, r->t_issued};
   __atomic_store_n(&wd_tail, wt + 1, __ATOMIC_RELEASE);
 
   DBG("job %lld L%d COPY slots=%d copies=%lld bytes=%lld par2=%d epoch=%u",
@@ -423,8 +465,14 @@ static void *worker_loop(void *arg) {
   (void)arg;
   if (!fake) {
     CUresult rc = f_ctx_set(ctx);
-    if (!rc) rc = f_stream_create(&streams[0], 0x1);
-    if (!rc) rc = f_stream_create(&streams[1], 0x1);
+    int prio_lo = 0, prio_hi = 0;
+    if (!rc && f_prio_range) rc = f_prio_range(&prio_lo, &prio_hi);
+    /* Strictly highest priority (e.g. -5 on Blackwell) isolates CE streams onto a
+       dedicated high-priority Hardware Work Queue (HQD), preventing Hyper-Q false
+       serialization deadlocks when main_stream (prio 0) enqueues cuStreamWaitValue32
+       ahead of streams[0]'s cuMemcpyDtoDAsync + cuStreamWriteValue32! */
+    if (!rc) rc = f_stream_create_prio ? f_stream_create_prio(&streams[0], 0x1, prio_hi) : f_stream_create(&streams[0], 0x1);
+    if (!rc) rc = f_stream_create_prio ? f_stream_create_prio(&streams[1], 0x1, prio_hi) : f_stream_create(&streams[1], 0x1);
     for (int i = 0; !rc && i < CHAIN; i++) rc = f_event_create(&chain[i], 0x2);
     if (rc) {
       fail(rc, "helper setup");
@@ -491,9 +539,17 @@ static void *guard_loop(void *arg) {
       if (tnow - e.t_issued > watchdog_s) {
         __atomic_store_n((volatile uint32_t *)(uintptr_t)e.flag_host, e.ce_epoch, __ATOMIC_RELEASE);
         if (!__atomic_load_n(&pce_status, __ATOMIC_ACQUIRE)) {
+          int q0 = -99, q1 = -99;
+          if (!fake && f_ctx_set && f_stream_query) {
+            if (f_ctx_set(ctx) == 0) {
+              q0 = (int)f_stream_query(streams[0]);
+              q1 = (int)f_stream_query(streams[1]);
+            }
+          }
           snprintf(pce_message, sizeof pce_message,
-                   "job %lld flag write never landed within %.2f s; forced open",
-                   (long long)e.id, watchdog_s);
+                   "job %lld L%d jit_ep=%d ce_ep=%u cur=%u slots=%d o0=%d o1=%d rdy=%llx q0=%d q1=%d flag write never landed within %.2f s; forced open",
+                   (long long)e.id, e.layer, e.jit_epoch, e.ce_epoch, cur, e.copied_slots,
+                   e.o0, e.o1, (unsigned long long)e.ready_evt, q0, q1, watchdog_s);
           __atomic_store_n(&pce_status, -3, __ATOMIC_RELEASE);
           fprintf(stderr, "pclb_ce_pull: %s\n", pce_message);
         }
@@ -552,6 +608,7 @@ int pce_init(
   wd_tail = 0;
   pce_message[0] = 0;
   memset((void *)ring_copied, 0, sizeof ring_copied);
+  memset((void *)last_copy_epoch, 0, sizeof last_copy_epoch);
   debug = getenv("PCLB_CE_DEBUG") != 0;
 
   if (fake) {
@@ -560,6 +617,7 @@ int pce_init(
     f_write = fake_write;
     f_wait_value = fake_wait_value;
     f_event_record = fake_record;
+    f_stream_query = fake_stream_query;
   } else {
     void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
     if (!lib) lib = dlopen("libcuda.so.1", RTLD_NOW);
@@ -572,8 +630,11 @@ int pce_init(
         !(f_stream_create = sym(lib, "cuStreamCreate")) ||
         !(f_event_create = sym(lib, "cuEventCreate")) ||
         !(f_event_record = sym(lib, "cuEventRecord")) ||
+        !(f_stream_query = sym(lib, "cuStreamQuery")) ||
         !(f_error_string = sym(lib, "cuGetErrorString")))
       return -1;
+    f_stream_create_prio = sym(lib, "cuStreamCreateWithPriority");
+    f_prio_range = sym(lib, "cuCtxGetStreamPriorityRange");
   }
   if (pthread_create(&worker, 0, worker_loop, 0)) return -1;
   running = 1;

@@ -8,6 +8,7 @@ Users of vLLM should always import **only** these wrappers.
 import contextlib
 import functools
 import importlib
+import importlib.util
 import os
 import shutil
 from collections.abc import Callable
@@ -847,7 +848,29 @@ def fp8_fp4_paged_mqa_logits(
 
 def has_deep_gemm_sparse_mqa() -> bool:
     """Whether the installed DeepGEMM provides the sparse-indexer kernels
-    (``fp8_fp4_(paged_)sparse_mqa_logits``, added in DeepGEMM 2.8, SM100-only)."""
+    (``fp8_fp4_(paged_)sparse_mqa_logits``, added in DeepGEMM 2.8, SM100-only).
+    Checks module source via importlib.util.find_spec before _lazy_init() so
+    non-worker processes (e.g., APIServer) do not initialize a CUDA context."""
+    if _fp8_fp4_sparse_mqa_logits_impl is None:
+        if not has_deep_gemm():
+            return False
+        for pkg in ("deep_gemm", "vllm.third_party.deep_gemm"):
+            spec = importlib.util.find_spec(pkg)
+            if spec is not None and spec.origin and os.path.isfile(spec.origin):
+                try:
+                    with open(spec.origin, encoding="utf-8", errors="ignore") as f:
+                        src = f.read()
+                    return all(
+                        sym in src
+                        for sym in (
+                            "fp8_fp4_sparse_mqa_logits",
+                            "fp8_fp4_paged_sparse_mqa_logits",
+                            "get_sparse_mqa_logits_metadata",
+                            "get_paged_sparse_mqa_logits_metadata",
+                        )
+                    )
+                except Exception:
+                    break
     _lazy_init()
     return (
         _fp8_fp4_sparse_mqa_logits_impl is not None

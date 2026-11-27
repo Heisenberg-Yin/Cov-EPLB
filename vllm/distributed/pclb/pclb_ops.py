@@ -105,3 +105,15 @@ def get_pclb_late_v3_mod(ep_size: int, num_experts: int):
         cuda_files=["pclb/pclb_common.cuh", "pclb/pclb_late_v3.cuh"],
         cuda_wrappers=[("run", f"{tpl}::run")],
     )
+@lru_cache(maxsize=16)
+def get_pclb_late_route_v4_mod(ep_size: int, num_experts: int):
+    """Fused 1-call SM100 late_v3 + exact route_v2 (cuts 63 FFI calls + 63 .view(-1) allocs/step)."""
+    args = make_cpp_args(is_arch_support_pdl())
+    tag = f"pclb_late_route_v4_r{ep_size}_e{num_experts}"
+    tpl = f"PclbLateRouteV4Kernel<{ep_size}, {num_experts}, {args}>"
+    return load_jit(
+        tag,
+        *args,
+        cuda_files=["pclb/pclb_common.cuh", "pclb/pclb_late_v3.cuh", "pclb/pclb_route_v2.cuh", "pclb/pclb_late_route_v4.cuh"],
+        cuda_wrappers=[("run_fused", f"{tpl}::run_fused")],
+    )

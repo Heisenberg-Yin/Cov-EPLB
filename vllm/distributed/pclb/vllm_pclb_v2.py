@@ -38,7 +38,47 @@ def _install_ce_drain_hooks() -> None:
     if _CE_HOOKS_INSTALLED:
         return
     _CE_HOOKS_INSTALLED = True
+    # 1. Triton official built-in kernel_load_start_hook: fires BEFORE EVERY cuModuleLoadData (even disk-cache hits!)
     try:
+        import triton
+        _prev_load_hook = getattr(triton.knobs.runtime, "kernel_load_start_hook", None)
+
+        def _guarded_kernel_load_start(*args, **kwargs):
+            _drain_ce_now()
+            if _prev_load_hook is not None:
+                return _prev_load_hook(*args, **kwargs)
+
+        triton.knobs.runtime.kernel_load_start_hook = _guarded_kernel_load_start
+    except Exception:
+        pass
+    # 2. Belt-and-suspenders: CompiledKernel._init_handles (only drains on first-ever load when self.module is None)
+    try:
+        import triton.compiler.compiler as _tc
+        _orig_init_handles = _tc.CompiledKernel._init_handles
+
+        def _guarded_init_handles(self, *args, **kwargs):
+            if getattr(self, "module", None) is None:
+                _drain_ce_now()
+            return _orig_init_handles(self, *args, **kwargs)
+
+        _tc.CompiledKernel._init_handles = _guarded_init_handles
+    except Exception:
+        pass
+    # 3. JITFunction._do_compile + all triton.compile aliases
+    try:
+        import triton.runtime.jit as _tj
+        _orig_do_compile = _tj.JITFunction._do_compile
+
+        def _guarded_do_compile(self, *args, **kwargs):
+            _drain_ce_now()
+            return _orig_do_compile(self, *args, **kwargs)
+
+        _tj.JITFunction._do_compile = _guarded_do_compile
+    except Exception:
+        pass
+    try:
+        import triton
+        import triton.compiler as _tcomp
         import triton.compiler.compiler as _tc
         _orig_compile = _tc.compile
 
@@ -47,8 +87,11 @@ def _install_ce_drain_hooks() -> None:
             return _orig_compile(*args, **kwargs)
 
         _tc.compile = _guarded_triton_compile
+        _tcomp.compile = _guarded_triton_compile
+        triton.compile = _guarded_triton_compile
     except Exception:
         pass
+    # 4. PyTorch context-sync / allocator flush hooks
     try:
         _orig_cuda_sync = torch.cuda.synchronize
 
@@ -57,6 +100,16 @@ def _install_ce_drain_hooks() -> None:
             return _orig_cuda_sync(device)
 
         torch.cuda.synchronize = _guarded_cuda_sync
+    except Exception:
+        pass
+    try:
+        _orig_empty_cache = torch.cuda.empty_cache
+
+        def _guarded_empty_cache():
+            _drain_ce_now()
+            return _orig_empty_cache()
+
+        torch.cuda.empty_cache = _guarded_empty_cache
     except Exception:
         pass
 _LPLB_SOLVERS: dict[int, Any] = {}
@@ -74,38 +127,35 @@ EPOCH_MASK = 0x7FFFFFFF
 HDR_WORDS = 16
 
 
-# ---- Pure CUDA VMM peer memory (ZERO peer CUDA contexts, ZERO cudaIpcOpenMemHandle!) ----
-# Guard triton.next_power_of_2: importing sglang.srt.utils overwrites it, breaking Triton 3.6 JIT AST checks in vLLM.
-try:
-    import triton as _triton_guard
-    _ORIG_TRITON_NP2 = getattr(_triton_guard, "next_power_of_2", None)
-except Exception:
-    _triton_guard = None
-    _ORIG_TRITON_NP2 = None
+# ---- Lazy Pure CUDA VMM helpers (imported ONLY inside GPU Worker processes, NEVER in APIServer!) ----
+_VMM_MOD = None
 
-try:
-    from .pclb_vmm import (
-        VmmSymmSlab as _VllmSymmSlab,
-        _is_dense_inner,
-        collect_storage_aliases,
-        setup_vmm_peer_weights,
-    )
-except ImportError:
-    from pclb_vmm import (
-    VmmSymmSlab as _VllmSymmSlab,
-    _is_dense_inner,
-    collect_storage_aliases,
-    setup_vmm_peer_weights,
-)
 
-if _triton_guard is not None and _ORIG_TRITON_NP2 is not None:
-    _triton_guard.next_power_of_2 = _ORIG_TRITON_NP2
+def _get_vmm():
+    global _VMM_MOD
+    if _VMM_MOD is not None:
+        return _VMM_MOD
+    # Guard triton.next_power_of_2: importing sglang.srt.utils overwrites it, breaking Triton 3.6 JIT AST checks in vLLM.
+    try:
+        import triton as _tg
+        _orig_np2 = getattr(_tg, "next_power_of_2", None)
+    except Exception:
+        _tg = None
+        _orig_np2 = None
+    try:
+        from . import pclb_vmm as _vmm
+    except ImportError:
+        import pclb_vmm as _vmm
+    if _tg is not None and _orig_np2 is not None:
+        _tg.next_power_of_2 = _orig_np2
+    _VMM_MOD = _vmm
+    return _vmm
 
 
 def _slot_bytes_view(t: torch.Tensor) -> torch.Tensor:
     lp = t.shape[0]
     n_el0 = t[0].numel()
-    assert t.stride(0) == n_el0 and _is_dense_inner(t[0]), (
+    assert t.stride(0) == n_el0 and _get_vmm()._is_dense_inner(t[0]), (
         f"Non-dense-slot MoE weight tensor {tuple(t.shape)} stride={t.stride()}"
     )
     row_bytes = n_el0 * t.element_size()
@@ -138,18 +188,40 @@ class VllmPclbRuntime:
         except Exception:
             DeepGemmMegaMoEExperts = None
             _moe_types = (MoERunner,)
-        from sglang.kernels.ops.moe.jitrep import jitrep_la_gemm_capped, jitrep_la_gemm_warmup
+        try:
+            import triton as _tg2
+            _orig_np2_2 = getattr(_tg2, "next_power_of_2", None)
+        except Exception:
+            _tg2 = None
+            _orig_np2_2 = None
+        try:
+            from .jitrep import jitrep_la_gemm_capped, jitrep_la_gemm_warmup
+        except ImportError:
+            from sglang.kernels.ops.moe.jitrep import jitrep_la_gemm_capped, jitrep_la_gemm_warmup
         self._la_gemm_capped = jitrep_la_gemm_capped
-        from sglang.kernels.ops.moe.pclb_ops import (
-            get_pclb_jit_mod,
-            get_pclb_late_v3_mod,
-            get_pclb_la_mod,
-            get_pclb_la_cnt_v2_mod,
-            get_pclb_route_mod,
-            get_pclb_route_v2_mod,
-        )
-        if _triton_guard is not None and _ORIG_TRITON_NP2 is not None:
-            _triton_guard.next_power_of_2 = _ORIG_TRITON_NP2
+        try:
+            from .pclb_ops import (
+                get_pclb_jit_mod,
+                get_pclb_late_route_v4_mod,
+                get_pclb_late_v3_mod,
+                get_pclb_la_mod,
+                get_pclb_la_cnt_v2_mod,
+                get_pclb_route_mod,
+                get_pclb_route_v2_mod,
+            )
+        except ImportError:
+            from sglang.kernels.ops.moe.pclb_ops import (
+                get_pclb_jit_mod,
+                get_pclb_late_route_v4_mod,
+                get_pclb_late_v3_mod,
+                get_pclb_la_mod,
+                get_pclb_la_cnt_v2_mod,
+                get_pclb_route_mod,
+                get_pclb_route_v2_mod,
+            )
+        _vmm = _get_vmm()
+        if _tg2 is not None and _orig_np2_2 is not None:
+            _tg2.next_power_of_2 = _orig_np2_2
 
         ep_grp = get_ep_group()
         self.R = int(ep_grp.world_size)
@@ -205,13 +277,13 @@ class VllmPclbRuntime:
         self.block_m = max(1, int(g("VLLM_PCLB_BLOCK_M", "16")))
         self.min_quota = max(1, int(g("VLLM_PCLB_MIN_QUOTA", "64"))) * self.rep_scale
         self.pull_blocks = max(1, int(g("VLLM_PCLB_PULL_BLOCKS", "16")))
-        self.copy_prio = int(g("VLLM_PCLB_COPY_PRIO", "0"))
+        self.copy_prio = int(g("VLLM_PCLB_COPY_PRIO", "-1"))
         self.swap_min_gain = max(0, int(g("VLLM_PCLB_SWAP_MIN_GAIN", "0"))) * self.rep_scale
         self.max_new_rk = max(0, int(g("VLLM_PCLB_MAX_NEW_RK", "1")))
         self.max_fanout = max(0, int(g("VLLM_PCLB_MAX_FANOUT", "2")))
         self.early_pull = int(g("VLLM_PCLB_EARLY_PULL", "0")) != 0
         self.pull_gate = g("VLLM_PCLB_PULL_GATE", "early" if self.early_pull else "late").lower()
-        self.pull_mode = g("VLLM_PCLB_PULL_MODE", "ce").lower()
+        self.pull_mode = g("VLLM_PCLB_PULL_MODE", "auto").lower()
         self.ce_mode = g("VLLM_PCLB_CE_MODE", "safe").lower()
         self.ce_streams = max(1, min(2, int(g("VLLM_PCLB_CE_STREAMS", "2"))))
         self.ce_warm_steps = max(0, int(g("VLLM_PCLB_CE_WARM_STEPS", "2")))
@@ -281,7 +353,7 @@ class VllmPclbRuntime:
                 _RUNNER_TO_IDX[id(runner)] = idx
                 _ROUTER_TO_IDX[id(runner.router)] = idx
             self._weight_lists.append(w_primary)
-            self._weight_aliases.append(collect_storage_aliases(w_primary, [runner, parent, w_eplb]))
+            self._weight_aliases.append(_vmm.collect_storage_aliases(w_primary, [runner, parent, w_eplb]))
             self.raw.append(views)
             if self.dev is None:
                 self.dev = views[0].device
@@ -326,6 +398,10 @@ class VllmPclbRuntime:
         assert dev is not None
         self.slot_nb = [int(v.shape[1]) for v in self.raw[0]]
         self.slot_bytes_total = sum(self.slot_nb)
+        if self.pull_mode == "auto":
+            # DeepGemmMegaMoE (e.g. DSV4.1 FP4, ~18 MB/slot) uses persistent 148-SM NVLink kernels;
+            # pure GPU SM pull on copy_stream finishes in ~0.1 ms inside 2.5 ms Attention with 0 CE sync!
+            self.pull_mode = "sm" if _MEGA_TO_IDX else "ce"
         self.decode_snap = g("VLLM_PCLB_DECODE_SNAP", "zero" if self.slot_bytes_total >= 40_000_000 else "off").lower()
         self.num_tensors = len(self.slot_nb)
 
@@ -339,7 +415,7 @@ class VllmPclbRuntime:
 
         # 1. Pure CUDA VMM peer home weight pointers (ZERO peer CUDA contexts, ZERO cudaIpcOpenMemHandle!)
         self._ipc_keep_alive: list = []
-        m_ptrs, self.raw = setup_vmm_peer_weights(
+        m_ptrs, self.raw = _vmm.setup_vmm_peer_weights(
             self.grp_ep, self.me, self.R, self._weight_lists, self._ipc_keep_alive,
             dev=dev, routed_lp=self.LP, extra_aliases=self._weight_aliases,
         )
@@ -364,7 +440,7 @@ class VllmPclbRuntime:
         dn0 = HDR_WORDS + 4 * nle
         dir0 = (dn0 + nl + 1) & ~1
         self.board_words = dir0 + 2 * nl * k_dim * 2
-        self._board_slab = _VllmSymmSlab(self.grp_ep, dev, self.board_words * 4, self.me, self.R)
+        self._board_slab = _vmm.VmmSymmSlab(self.grp_ep, dev, self.board_words * 4, self.me, self.R)
         self.own_board = self._board_slab.local.view(torch.int32)
         self.board_ptrs = torch.tensor(self._board_slab.ptrs, dtype=torch.int64, device=dev)
 
@@ -381,7 +457,7 @@ class VllmPclbRuntime:
         la_bytes = nl * CONF_SUB * la_k * 2
         tr_bytes = nl * CONF_SUB * self.topk * 4
         buf_bytes = 16 + la_bytes + tr_bytes
-        self._conf_slab = _VllmSymmSlab(self.grp_ep, dev, 2 * buf_bytes, self.me, self.R)
+        self._conf_slab = _vmm.VmmSymmSlab(self.grp_ep, dev, 2 * buf_bytes, self.me, self.R)
         self.conf_ptrs = torch.tensor(self._conf_slab.ptrs, dtype=torch.int64, device=dev)
         self.conf_la_views = [[], []]
         self.conf_tr_views = [[], []]
@@ -431,6 +507,7 @@ class VllmPclbRuntime:
             self.jit_plan_call_dev = self.jit_plan_dev
         self.ce_handles: list = [None] * nl
         self._ce_seen_toks: set[int] = set()
+        self._ce_seen_layer_m: set[int] = set()
         self._ce_max_tok: int = 0
         self._ce_is_new_high: bool = False
         self._ce_step_last_h: deque = deque()
@@ -485,6 +562,7 @@ class VllmPclbRuntime:
         self.late_blk_hist = torch.zeros(32 * self.E, dtype=torch.int32, device=dev)
         self.late_blk_quota = torch.zeros(32 * self.NREP, dtype=torch.int32, device=dev)
         self.late_mod = get_pclb_late_v3_mod(self.R, self.E) if self.rep_scale > 1 else None
+        self.late_route_mod = get_pclb_late_route_v4_mod(self.R, self.E) if self.rep_scale > 1 else None
         _w_ids2d = torch.zeros((1, self.topk), dtype=torch.int32, device=dev)
         _w_sp = torch.zeros(self.P, dtype=torch.int32, device=dev)
         _w_cnt = torch.zeros(self.P, dtype=torch.int32, device=dev)
@@ -497,6 +575,25 @@ class VllmPclbRuntime:
                 self.late_block_m, 1, 1, self.mtile_mode, 0,
             )
             self.route_v2_mod.run_exact(_w_ids2d.view(-1), self.split_exact, self.late_blk_quota, self.LP, self.EH, self.E, self.NREP, 0)
+        if self.late_route_mod is not None:
+            self.late_route_mod.run_fused(
+                _w_ids2d, self.board_ptrs, _w_sp, self.split_exact,
+                self.late_blk_hist, self.late_blk_quota, self.late_scratch, self.late_bar,
+                None, None, None, 0, 1, 0, self.NL, 0,
+                self.late_block_m, 1, 1, self.mtile_mode, 0, 0,
+            )
+        # Pre-slice per-layer tensor views ONCE at init (eliminates ~250 PyTorch view allocations/step!)
+        self._split_v = [self.split_dev[l] for l in range(nl)]
+        self._cnt_v = [self.cnt_dev[l] for l in range(nl)]
+        self._ghist_v = [self.ghist_dev[l] for l in range(nl)]
+        self._rep_v = [self.rep_dev[l] for l in range(nl)]
+        self._rep_out_v = [self.rep_out_dev[l] for l in range(nl)]
+        self._jit_g_v = [self.jit_g_dev[l] for l in range(nl)]
+        self._jit_sp_v = [self.jit_split_plan[l] for l in range(nl)]
+        self._jit_ed_v = [self.jit_exp_dir[l] for l in range(nl)]
+        self._conf_S_v = [self.conf_S[l] for l in range(nl)] if self.donor_mode >= 2 else [None] * nl
+        self._conf_tail_v = [self.conf_tail[l] for l in range(nl)] if self.donor_mode >= 2 else [None] * nl
+        self._dual_q12_v = [self.dual_q12[l] for l in range(nl)] if self.dual_on else [None] * nl
         _w_log = torch.zeros((8, self.E), dtype=torch.float32, device=dev)
         _w_c = torch.zeros(self.E, dtype=torch.int32, device=dev)
         _w_dn = torch.zeros(1, dtype=torch.int32, device=dev)
@@ -516,18 +613,23 @@ class VllmPclbRuntime:
         self._use_safe_step = False
         self._main_stream = torch.cuda.current_stream(dev)
         self._main_stream_ptr = int(self._main_stream.cuda_stream)
+        self.ce_tail_skip = max(0, int(g("VLLM_PCLB_CE_TAIL_SKIP", "3" if self.ce_end_drain else "0")))
+        if self.ce_tail_skip >= nl - 1:
+            self.ce_tail_skip = 0
         self.pace_skip = (
             (int(g("VLLM_PCLB_PACE_SKIP", "1")) != 0)
-            and (self.pace_stride > 1)
-            and (self.split_mode == "true")
-            and (self.late_mod is not None)
+            and (self.pace_stride > 1 or self.ce_tail_skip > 0)
         )
         self._pace_allow_bool: list[list[bool]] = []
         self._pace_skip_idx: list[Optional[torch.Tensor]] = []
         if self.pace_skip:
             ps = self.pace_stride
+            cut = nl - self.ce_tail_skip
             for ph in range(ps):
-                allow = [(l == 0) or (((l + ph) % ps) == 0) for l in range(nl)]
+                allow = [
+                    (l == 0) or ((l < cut) and (((l + ph) % ps) == 0))
+                    for l in range(nl)
+                ]
                 self._pace_allow_bool.append(allow)
                 sk = [l for l in range(1, nl) if not allow[l]]
                 self._pace_skip_idx.append(
@@ -536,6 +638,8 @@ class VllmPclbRuntime:
         self._step_allow_copy: Optional[list[bool]] = None
         self._step_do_conf = False
         self._ce_is_unseen_tok = False
+        self._post_decode_safe_rem = 0
+        self.log_every = max(0, int(g("VLLM_PCLB_LOG_EVERY", "0")))
         if self._use_ce:
             _install_ce_drain_hooks()
         self._step_t0 = 0.0
@@ -596,9 +700,9 @@ class VllmPclbRuntime:
         dist.barrier(group=self.grp_ep)
         if self.me == 0:
             logger.info(
-                "VLLM_PCLB installed: R=%d E=%d K=%d (s=%d, LP=%d) NL=%d gemm=%s la_mode=%s ce_mode=%s ce_drain=%d pace=%d(skip=%d) dec_snap=%s dec_int=%d late_bm=%d donor=%s rep_scale=%d min_q=%d swap_g=%d in %.2fs",
-                self.R, self.E, self.topk, self.K, self.LP, self.NL,
-                self.la_gemm_backend, self.la_mode, self.ce_mode, int(self.ce_end_drain), self.pace_stride, int(self.pace_skip), self.decode_snap, self.decode_interval, self.late_block_m,
+                "VLLM_PCLB installed: R=%d E=%d K=%d (s=%d, LP=%d) NL=%d pull=%s gemm=%s la_mode=%s ce_mode=%s ce_drain=%d(tail=%d) pace=%d(skip=%d) dec_snap=%s dec_int=%d late_bm=%d donor=%s rep_scale=%d min_q=%d swap_g=%d in %.2fs",
+                self.R, self.E, self.topk, self.K, self.LP, self.NL, self.pull_mode,
+                self.la_gemm_backend, self.la_mode, self.ce_mode, int(self.ce_end_drain), self.ce_tail_skip, self.pace_stride, int(self.pace_skip), self.decode_snap, self.decode_interval, self.late_block_m,
                 self.donor_name, self.rep_scale,
                 self.min_quota, self.swap_min_gain, time.perf_counter() - t0,
             )
@@ -646,6 +750,7 @@ class VllmPclbRuntime:
                     self.ce_puller.wait_all_issued()
                     self._ce_step_last_h.clear()
                 self._snap_decode_split()
+            self._post_decode_safe_rem = 2
             self.n_decode += 1
             self.decode_steps_since_sync += 1
             self.decode_tok_accum += int(num_tokens)
@@ -662,15 +767,19 @@ class VllmPclbRuntime:
         self._main_stream = main
         self._main_stream_ptr = int(main.cuda_stream)
         self._ce_is_new_high = self.tok_step > self._ce_max_tok
-        self._ce_is_unseen_tok = (self.tok_step not in self._ce_seen_toks)
+        self._ce_tok_key = self.tok_step if _MEGA_TO_IDX else (self.tok_step >> 9)
+        self._ce_is_unseen_tok = (self._ce_tok_key not in self._ce_seen_toks)
+        post_dec_safe = self._post_decode_safe_rem > 0
+        if post_dec_safe:
+            self._post_decode_safe_rem -= 1
         self._use_safe_step = (
             self.ce_mode == "safe"
             or self.n_prefill <= self.ce_warm_steps
             or self._ce_is_new_high
-            or self._ce_is_unseen_tok
+            or post_dec_safe
         )
         if self.ce_puller is not None and not self.ce_end_drain:
-            if self._ce_is_new_high or self._ce_is_unseen_tok:
+            if self._ce_is_new_high or self._ce_is_unseen_tok or post_dec_safe:
                 self.ce_puller.wait_all_issued()
                 self._ce_step_last_h.clear()
             else:
@@ -726,7 +835,8 @@ class VllmPclbRuntime:
             self._step_allow_copy = self._pace_allow_bool[ph]
             sk = self._pace_skip_idx[ph]
             if sk is not None:
-                # Race-free pre-stamp ONLY for non-paced layers BEFORE run_begin_step's __threadfence_system!
+                # Race-free pre-stamp for non-paced layers BEFORE run_begin_step's __threadfence_system!
+                # Required on BOTH split_mode=="true" (DP=1) and split_mode=="plan" (DP=8) so sCur stays fresh!
                 self.b_dir[self.jit_epoch & 1].index_copy_(
                     0, sk, self.own_cur.index_select(0, sk).to(torch.int64) | (int(self.jit_epoch) << 32)
                 )
@@ -832,13 +942,13 @@ class VllmPclbRuntime:
             if topk_ids.shape[0] > 0:
                 if topk_ids.is_contiguous() and topk_ids.dtype in (torch.int32, torch.int64):
                     self.route_v2_mod.run_plan(
-                        topk_ids, self.split_dev[idx], self.cnt_dev[idx], None,
+                        topk_ids, self._split_v[idx], self._cnt_v[idx], None,
                         self.LP, self.EH, self.E, 1, 0, 1, 0,
                     )
                 else:
                     t32 = topk_ids.to(torch.int32).contiguous()
                     self.route_v2_mod.run_plan(
-                        t32, self.split_dev[idx], self.cnt_dev[idx], None,
+                        t32, self._split_v[idx], self._cnt_v[idx], None,
                         self.LP, self.EH, self.E, 1, 0, 1, 0,
                     )
                     return t32.to(topk_ids.dtype)
@@ -860,30 +970,44 @@ class VllmPclbRuntime:
             c_msave = min(self.conf_m_save, (m_tk + c_step - 1) // c_step)
 
         ran_late_v3 = False
+        ran_fused = False
         ce_h = self.ce_handles[idx]
         self.ce_handles[idx] = None
         wait_pull = self.jit_done_evt_ptrs[idx] if self.jit_pending[idx] else 0
         self.jit_pending[idx] = False
-        if self.jit_plan_pending[idx] or (self.pace_skip and idx > 0):
+        if self.jit_plan_pending[idx] or (self.pace_skip and self.split_mode == "true" and idx > 0):
             wait_plan = self.jit_plan_evt_ptrs[idx] if self.jit_plan_pending[idx] else 0
             self.jit_plan_pending[idx] = False
             if self.split_mode == "true" and self.late_mod is not None and topk_ids.shape[0] > 0:
                 if not topk_ids.is_contiguous() or topk_ids.dtype not in (torch.int32, torch.int64):
                     topk_ids = topk_ids.to(torch.int32).contiguous()
-                if ce_h is not None or self._tl.active:
+                if ce_h is not None or tl_on:
                     evt_first = wait_plan
                 else:
                     evt_first = wait_pull if wait_pull != 0 else wait_plan
                     wait_pull = 0
-                self.late_mod.run(
-                    topk_ids.view(-1), self.board_ptrs, self.split_dev[idx], self.split_exact,
-                    self.late_blk_hist, self.late_blk_quota, self.late_scratch, self.late_bar,
-                    self.cnt_dev[idx], conf_tr, None,
-                    int(topk_ids.shape[0]), self.topk, c_msave, c_step,
-                    idx, self.NL, self.jit_epoch,
-                    self.late_block_m, self.local_late_min_quota, WF_ITERS, self.mtile_mode, evt_first,
-                )
-                ran_late_v3 = True
+                if (not tl_on) and self.late_route_mod is not None:
+                    self.late_route_mod.run_fused(
+                        topk_ids, self.board_ptrs, self._split_v[idx], self.split_exact,
+                        self.late_blk_hist, self.late_blk_quota, self.late_scratch, self.late_bar,
+                        self._cnt_v[idx], conf_tr, None,
+                        c_msave, c_step,
+                        idx, self.NL, self.jit_epoch,
+                        self.late_block_m, self.local_late_min_quota, WF_ITERS, self.mtile_mode,
+                        evt_first, wait_pull,
+                    )
+                    wait_pull = 0
+                    ran_fused = True
+                else:
+                    self.late_mod.run(
+                        topk_ids.view(-1), self.board_ptrs, self._split_v[idx], self.split_exact,
+                        self.late_blk_hist, self.late_blk_quota, self.late_scratch, self.late_bar,
+                        self._cnt_v[idx], conf_tr, None,
+                        int(topk_ids.shape[0]), self.topk, c_msave, c_step,
+                        idx, self.NL, self.jit_epoch,
+                        self.late_block_m, self.local_late_min_quota, WF_ITERS, self.mtile_mode, evt_first,
+                    )
+                    ran_late_v3 = True
             else:
                 c = self._la_cfg_np
                 c[0], c[1], c[2], c[3], c[4] = idx, self.NL, self.board_epoch, self.min_quota, self.block_m
@@ -892,12 +1016,10 @@ class VllmPclbRuntime:
                 c[15], c[16], c[17] = wait_plan, 0, self.score_act[idx]
                 self.la_mod.run(
                     self.la_empty, self.bias[idx], None, None, None, None, None, None,
-                    self.board_ptrs, self.ghist_dev[idx], self.rep_dev[idx], self.rep_out_dev[idx],
-                    self.split_dev[idx], self.la_stat, None, None, None,
-                    self.conf_S[idx] if self.donor_mode >= 2 else None,
-                    self.conf_tail[idx] if self.donor_mode >= 2 else None,
-                    self.dual_q12[idx] if self.dual_on else None,
-                    None, self.jit_g_dev[idx], self.jit_split_plan[idx], self.jit_exp_dir[idx],
+                    self.board_ptrs, self._ghist_v[idx], self._rep_v[idx], self._rep_out_v[idx],
+                    self._split_v[idx], self.la_stat, None, None, None,
+                    self._conf_S_v[idx], self._conf_tail_v[idx], self._dual_q12_v[idx],
+                    None, self._jit_g_v[idx], self._jit_sp_v[idx], self._jit_ed_v[idx],
                     self._la_cfg, 0.0, self.donor_tau,
                 )
 
@@ -908,7 +1030,7 @@ class VllmPclbRuntime:
                 wait_pull = 0
             self._tl.mark_after_wait(idx, main)
 
-        if topk_ids.shape[0] > 0:
+        if (not ran_fused) and topk_ids.shape[0] > 0:
             if ran_late_v3:
                 self.route_v2_mod.run_exact(
                     topk_ids.view(-1), self.split_exact, self.late_blk_quota,
@@ -917,21 +1039,31 @@ class VllmPclbRuntime:
             else:
                 if topk_ids.is_contiguous() and topk_ids.dtype in (torch.int32, torch.int64):
                     self.route_v2_mod.run_plan(
-                        topk_ids, self.split_dev[idx], self.cnt_dev[idx], conf_tr,
+                        topk_ids, self._split_v[idx], self._cnt_v[idx], conf_tr,
                         self.LP, self.EH, self.E, 1, c_msave, c_step, wait_pull,
                     )
                 else:
                     t32 = topk_ids.to(torch.int32).contiguous()
                     self.route_v2_mod.run_plan(
-                        t32, self.split_dev[idx], self.cnt_dev[idx], conf_tr,
+                        t32, self._split_v[idx], self._cnt_v[idx], conf_tr,
                         self.LP, self.EH, self.E, 1, c_msave, c_step, wait_pull,
                     )
                     topk_ids = t32.to(topk_ids.dtype)
         elif wait_pull != 0:
             main.wait_event(self.jit_done_evt[idx])
 
+        m_hs = int(hidden_states.shape[0])
+        _unseen_m = False
+        if self._use_ce and m_hs > 0:
+            m_key = (m_hs >> 6) if m_hs >= 64 else m_hs
+            if m_key not in self._ce_seen_layer_m:
+                _unseen_m = True
+                self.ce_puller.wait_all_issued()
+                self._ce_step_last_h.clear()
+                self._ce_seen_layer_m.add(m_key)
+
         if ce_h is not None:
-            if self._use_safe_step:
+            if self._use_safe_step or _unseen_m or m_hs <= 16:
                 copied = self.ce_puller.wait_issued_fast(ce_h[0])
                 if copied > 0:
                     self.ce_puller.wait_stream_fast(self._main_stream_ptr, ce_h[1], ce_h[2])
@@ -941,7 +1073,6 @@ class VllmPclbRuntime:
             self._tl.mark_after_route(idx, main)
 
         nxt = idx + 1
-        m_hs = int(hidden_states.shape[0])
         if nxt < self.NL and self.la_rows > 0 and m_hs > 0:
             want_plan = (self._step_allow_copy is None) or self._step_allow_copy[nxt]
             if want_plan or self._step_do_conf:
@@ -1054,12 +1185,10 @@ class VllmPclbRuntime:
                 self.post_moe_evt[idx].record(self._main_stream)
             self._tl.mark_copy_start(nxt, self.copy_stream, post_evt=(self.post_moe_evt[idx] if gate == "late" else None), la_evt=(self.la_done_evt[nxt] if la_evt != 0 else None))
         self.jit_mod.run_after_moe(
-            self.board_ptrs, self.ghist_dev[nxt], self.own_cur_flat, self.jit_plan_call_dev,
+            self.board_ptrs, self._ghist_v[nxt], self.own_cur_flat, self.jit_plan_call_dev,
             self.jit_barrier_dev, self.jit_stat,
-            self.conf_S[nxt] if self.donor_mode >= 2 else None,
-            self.conf_tail[nxt] if self.donor_mode >= 2 else None,
-            self.dual_q12[nxt] if self.dual_on else None,
-            self.jit_g_dev[nxt], self.jit_split_plan[nxt], self.jit_exp_dir[nxt],
+            self._conf_S_v[nxt], self._conf_tail_v[nxt], self._dual_q12_v[nxt],
+            self._jit_g_v[nxt], self._jit_sp_v[nxt], self._jit_ed_v[nxt],
             self.b_dir_flat, self.mirror_ptrs_dev, self.dst_ptrs_dev, self.slot_nb_dev,
             self._after_cfg, self.donor_tau,
         )
@@ -1104,9 +1233,16 @@ class VllmPclbRuntime:
                 self._ce_max_tok = max(self._ce_max_tok, self.tok_step)
                 self._ce_is_new_high = False
             if was_unseen:
-                self._ce_seen_toks.add(self.tok_step)
+                self._ce_seen_toks.add(self._ce_tok_key)
                 self._ce_is_unseen_tok = False
             td0 = time.perf_counter()
+            want_log = (
+                self.me == 0
+                and (
+                    self.n_prefill == 5
+                    or (self.log_every > 0 and self.n_prefill % self.log_every == 0)
+                )
+            )
             if self.ce_puller is not None:
                 need_drain = (
                     self.ce_end_drain
@@ -1114,7 +1250,7 @@ class VllmPclbRuntime:
                     or (not self.ce_end_drain and was_unseen)
                     or self.n_prefill <= self.ce_warm_steps
                     or self._tl.active
-                    or (self.me == 0 and (self.n_prefill == 5 or self.n_prefill % 50 == 0))
+                    or want_log
                 )
                 if need_drain:
                     self.ce_puller.wait_all_issued()
@@ -1129,7 +1265,7 @@ class VllmPclbRuntime:
                 self._cpu_steps += 1
             if self._tl.active:
                 self._tl.finish_and_dump(jit_plan_evt=self.jit_plan_evt, jit_done_evt=self.jit_done_evt, jit_plan_dev=self.jit_plan_dev, jit_stat_dev=self.jit_stat)
-            if self.me == 0 and (self.n_prefill == 5 or self.n_prefill % 50 == 0):
+            if want_log:
                 err = self.err_dev.cpu().tolist()
                 st = self.jit_stat.cpu().tolist()[:6]
                 ce_s = f" ce={self.ce_puller.stats_dict()}" if self.ce_puller is not None else ""
@@ -1258,11 +1394,11 @@ def install() -> None:
     use_lplb = os.environ.get("VLLM_LPLB", "0").strip() == "1"
     if not (use_pclb or use_lplb):
         return
+    if use_pclb:
+        os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "32")
     _INSTALLED = True
 
     from vllm.distributed.eplb.eplb_state import EplbState
-    from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
-    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
     # 1. Patch initial physical_to_logical_map so weights load directly in homes-first (PCLB) or xrank (LPLB)!
     orig_build_map = EplbState.build_initial_global_physical_to_logical_map
@@ -1285,10 +1421,41 @@ def install() -> None:
 
     EplbState.build_initial_global_physical_to_logical_map = _patched_build_map
 
-    # 2. Patch EplbState.add_model to install PCLB or LPLB runtime & disable periodic EPLB shuffles
+    _LAST_DP_SYNC: list = [None, None]
+    _CG_FULL = None
+    _WORKER_HOOKS_DONE = [False]
+
+    def _install_worker_hooks() -> None:
+        nonlocal _CG_FULL
+        if _WORKER_HOOKS_DONE[0]:
+            return
+        _WORKER_HOOKS_DONE[0] = True
+        try:
+            from vllm.config.compilation import CUDAGraphMode as _CGM
+            _CG_FULL = _CGM.FULL
+            import vllm.v1.worker.gpu.dp_utils as _dp_u
+            import vllm.v1.worker.gpu.model_runner as _mr_u
+            _orig_dispatch_dp = _dp_u.dispatch_cg_and_sync_dp
+
+            def _patched_dispatch_dp(*args, **kwargs):
+                bd, ds = _orig_dispatch_dp(*args, **kwargs)
+                _LAST_DP_SYNC[0] = bd
+                _LAST_DP_SYNC[1] = ds
+                return bd, ds
+
+            _dp_u.dispatch_cg_and_sync_dp = _patched_dispatch_dp
+            _mr_u.dispatch_cg_and_sync_dp = _patched_dispatch_dp
+        except Exception:
+            pass
+        from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
+        from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+        _patch_router_and_runner(BaseRouter, MoERunner)
+
+    # 2. Patch EplbState.add_model to install PCLB or LPLB runtime & worker-only hooks (ZERO CUDA init in APIServer!)
     orig_add_model = EplbState.add_model
 
     def _patched_add_model(self, model, model_config, model_name=None):
+        _install_worker_hooks()
         orig_add_model(self, model, model_config, model_name=model_name)
         self.expert_rearrangement_step_interval = 10**9
         self.is_async = False
@@ -1300,16 +1467,20 @@ def install() -> None:
 
     EplbState.add_model = _patched_add_model
 
-    # 3. Patch EplbState.prepare_forward -> PCLB begin_step, and disable unused EplbState.step()
-    #    (skips ~11 GiB rearrange(is_profile=True) peak scratch + per-step load window zero/copy!)
+    # 3. Patch EplbState.prepare_forward -> DP-lockstep PCLB begin_step, and disable unused EplbState.step()
     orig_prepare = EplbState.prepare_forward
 
     def _patched_prepare(self, model_config, num_unpadded_tokens, ubatch_slices=None):
         orig_prepare(self, model_config, num_unpadded_tokens, ubatch_slices=ubatch_slices)
         if _PCLB_RT is not None:
-            # Classify prefill vs decode cleanly by token count threshold (prefill chunks >= 256 or eager)
-            is_ext = (not torch.cuda.is_current_stream_capturing()) and (num_unpadded_tokens >= 256)
-            _PCLB_RT.begin_step(int(num_unpadded_tokens), is_extend=is_ext)
+            bd, ds = _LAST_DP_SYNC
+            if ds is not None and getattr(ds, "num_tokens_across_dp", None) is not None:
+                max_tok_global = int(ds.num_tokens_across_dp.max().item())
+            else:
+                max_tok_global = int(num_unpadded_tokens)
+            is_full_cg = (_CG_FULL is not None and bd is not None and getattr(bd, "cg_mode", None) == _CG_FULL)
+            is_ext = (not torch.cuda.is_current_stream_capturing()) and (not is_full_cg) and (max_tok_global >= 256)
+            _PCLB_RT.begin_step(max(int(num_unpadded_tokens), 1), is_extend=is_ext)
 
     EplbState.prepare_forward = _patched_prepare
 
@@ -1318,67 +1489,67 @@ def install() -> None:
 
     EplbState.step = _patched_eplb_step
 
-    # 4. Patch BaseRouter._apply_eplb_mapping
-    orig_apply_map = BaseRouter._apply_eplb_mapping
+    def _patch_router_and_runner(BaseRouter, MoERunner) -> None:
+        # 4. Patch BaseRouter._apply_eplb_mapping
+        orig_apply_map = BaseRouter._apply_eplb_mapping
 
-    def _patched_apply_map(self, topk_ids: torch.Tensor) -> torch.Tensor:
-        if use_pclb and _PCLB_RT is not None and id(self) in _ROUTER_TO_IDX:
-            return topk_ids  # PCLB route kernel converts logical->home + redirects in one fused pass
-        if use_lplb:
-            idx = _ROUTER_TO_IDX.get(id(self))
-            if idx is not None and idx in _LPLB_SOLVERS:
-                return _LPLB_SOLVERS[idx].map_ids(topk_ids)
-        return orig_apply_map(self, topk_ids)
+        def _patched_apply_map(self, topk_ids: torch.Tensor) -> torch.Tensor:
+            if use_pclb and _PCLB_RT is not None and id(self) in _ROUTER_TO_IDX:
+                return topk_ids  # PCLB route kernel converts logical->home + redirects in one fused pass
+            if use_lplb:
+                idx = _ROUTER_TO_IDX.get(id(self))
+                if idx is not None and idx in _LPLB_SOLVERS:
+                    return _LPLB_SOLVERS[idx].map_ids(topk_ids)
+            return orig_apply_map(self, topk_ids)
 
-    BaseRouter._apply_eplb_mapping = _patched_apply_map
+        BaseRouter._apply_eplb_mapping = _patched_apply_map
 
-    # 5. Patch MoERunner._apply_quant_method for PCLB pre_moe + post_moe (zero per-layer import!)
-    if use_pclb:
-        from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExpertsOrder
-        _NO_OVERLAP = SharedExpertsOrder.NO_OVERLAP
-        orig_apply_qm = MoERunner._apply_quant_method
+        # 5. Patch MoERunner._apply_quant_method for PCLB pre_moe + post_moe (zero per-layer import!)
+        if use_pclb:
+            from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExpertsOrder
+            _NO_OVERLAP = SharedExpertsOrder.NO_OVERLAP
+            orig_apply_qm = MoERunner._apply_quant_method
 
-        def _patched_apply_qm(
-            self,
-            hidden_states,
-            router_logits,
-            shared_experts_input,
-            input_ids=None,
-            shared_experts_overlapping=False,
-        ):
-            idx = _RUNNER_TO_IDX.get(id(self))
-            rt = _PCLB_RT
-            if rt is None or idx is None or self.routed_experts.quant_method.is_monolithic:
-                return orig_apply_qm(
-                    self, hidden_states, router_logits, shared_experts_input,
-                    input_ids=input_ids, shared_experts_overlapping=shared_experts_overlapping,
+            def _patched_apply_qm(
+                self,
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids=None,
+                shared_experts_overlapping=False,
+            ):
+                idx = _RUNNER_TO_IDX.get(id(self))
+                rt = _PCLB_RT
+                if rt is None or idx is None or self.routed_experts.quant_method.is_monolithic:
+                    return orig_apply_qm(
+                        self, hidden_states, router_logits, shared_experts_input,
+                        input_ids=input_ids, shared_experts_overlapping=shared_experts_overlapping,
+                    )
+                self._maybe_apply_shared_experts(shared_experts_input, _NO_OVERLAP)
+                topk_weights, topk_ids = self.router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    topk_indices_dtype=self._quant_method.topk_indices_dtype,
+                    input_ids=input_ids,
                 )
-            self._maybe_apply_shared_experts(shared_experts_input, _NO_OVERLAP)
-            topk_weights, topk_ids = self.router.select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                topk_indices_dtype=self._quant_method.topk_indices_dtype,
-                input_ids=input_ids,
-            )
-            topk_ids = rt.pre_moe(idx, hidden_states, topk_ids)
-            fused_out = self.routed_experts.forward_modular(
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=self._shared_experts,
-                shared_experts_input=shared_experts_input,
-            )
-            rt.post_moe(idx)
-            if shared_experts_overlapping:
-                assert self._shared_experts is not None
-                self._shared_experts.wait()
-            return (
-                self._shared_experts.output if self._shared_experts is not None else None,
-                fused_out,
-            )
+                topk_ids = rt.pre_moe(idx, hidden_states, topk_ids)
+                fused_out = self.routed_experts.forward_modular(
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=self._shared_experts,
+                    shared_experts_input=shared_experts_input,
+                )
+                rt.post_moe(idx)
+                if shared_experts_overlapping:
+                    assert self._shared_experts is not None
+                    self._shared_experts.wait()
+                return (
+                    self._shared_experts.output if self._shared_experts is not None else None,
+                    fused_out,
+                )
 
-        MoERunner._apply_quant_method = _patched_apply_qm
-
+            MoERunner._apply_quant_method = _patched_apply_qm
     # 6. Patch DeepGemmMegaMoEExperts weight-load mapping + forward for native MegaMoE PCLB + LPLB (e.g., DeepSeek-V4.1-Flash!)
     try:
         from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import DeepGemmMegaMoEExperts

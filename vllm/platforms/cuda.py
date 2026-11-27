@@ -736,11 +736,10 @@ class CudaPlatformBase(Platform):
     @cache
     def is_arch_support_pdl(cls) -> bool:
         try:
-            device = torch.cuda.current_device()
-            major, _ = torch.cuda.get_device_capability(device)
+            cap = cls.get_device_capability()
+            return cap is not None and cap.major >= 9
         except Exception:
             return False
-        return major >= 9
 
 
 # NVML utils
