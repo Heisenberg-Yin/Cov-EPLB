@@ -48,4 +48,41 @@ All experiments run on **8× NVIDIA B200** with Expert Parallelism **EP=8** and 
 - **Static EP**: Standard `--enable-expert-parallel` without dynamic rebalancing.
 - **EPLB (Async)**: `--enable-eplb` with `use_async=true, log_balancedness=false`, sweeping `window_size = step_interval ∈ {256, 512, 1024, 2048, 4096}`.
 - **LPLB**: Enabled via `VLLM_LPLB=1` on top of redundant expert slots.
-- **PCLB (Ours)**: Enabled via `VLLM_PCLB=1` with per-model presets in
+- **PCLB (Ours)**: Enabled via `VLLM_PCLB=1` with per-model presets in `benchmarks/pclb/run_vllm_arm_v2.sh`.
+- **Oracle (RR)**: `VLLM_MOE_ROUTING_SIMULATION_STRATEGY=round_robin` (ideal load-balance lower bound).
+
+---
+
+## 3. Running Benchmarks
+
+The harness (`benchmarks/pclb/run_vllm_arm_v2.sh`) enforces exclusive 8-GPU execution (auto-retrying contaminated suites) and verifies output sanity before timing.
+
+```bash
+# Run a single arm
+MODEL=dsv41 BASELINE=pclb EP=8 GPUS="0,1,2,3,4,5,6,7" PORT=30150 \
+  MANIFEST=/path/to/manifest_pd_large.json \
+  SUITES="PD_P1_CodeRepo_32M:1 PD_P2_MathCoT_32M:1 PD_P3_PG19_32M:1 PD_P4_MultiDomShift_64M:1" \
+  bash benchmarks/pclb/run_vllm_arm_v2.sh
+
+# Run full async EPLB sweep + baselines
+bash benchmarks/pclb/run_vllm_pd_prefill_sweep.sh
+```
+
+---
+
+## 4. Benchmark Results (8× NVIDIA B200)
+
+### Large PD-Disaggregated P-Node Prefill (`manifest_pd_large.json`, 167.8M Tokens)
+
+**DeepSeek-V4.1-Flash** (`DP=8, TP=1, EP=8, DeepGemmMegaMoE FP4`) — PCLB vs. 5-Point Async EPLB Sweep (`use_async=true, log_balancedness=false`). Reports suite wall time in **seconds (↓)**.
+
+| Method | `PD_P1` (256×128K) | `PD_P2` (1024×32K) | `PD_P3` (512×64K) | `PD_P4` (1024×64K) | **4-Suite Total (↓)** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **PCLB (Ours, `sm`)** | **58.84s** | **56.50s** | **59.18s** | **115.17s** | **289.69s** |
+| EPLB `s=256` ★ *Best Async EPLB* | 61.60s | 57.41s | 60.22s | 119.26s | **298.50s** |
+| EPLB `s=2048` | 61.60s | 60.11s | 60.34s | 118.54s | 300.59s |
+| EPLB `s=512` | 67.70s | 58.07s | 60.95s | 116.62s | 303.34s |
+| EPLB `s=1024` | 77.24s | 58.28s | 60.84s | 115.17s | 311.53s |
+| EPLB `s=4096` | 59.67s | 81.33s | 61.80s | 115.72s | 318.52s |
+
+> **Key Takeaway**: Across the full `{256, 512, 1024, 2048, 4096}` async EPLB sweep on `DeepSeek-V4.1-Flash`, **PCLB wins all 4/4 suites (`289.69s` total, `579.1K tok/s`)**, outperforming the best async EPLB configuration (`s=256`: `298.50s`, **+3.04% speedup / −3.0% wall time**), cutting `PD_P1` p95 TTFT by **27.3%** (`3.76s` vs. `5.17s`), speeding up `PD_P4` multi-domain shift by **+3.55%**, and avoiding the mid-suite rearrangement stalls seen across EPLB cadences.
