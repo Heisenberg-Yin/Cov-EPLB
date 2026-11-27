@@ -1,4 +1,4 @@
-# vLLM-PCLB: Predictive Communication-Free Load Balancing for MoE Serving
+# vLLM-PCLB: Predict and Correct: Lightweight Dynamic MoE Load Balancing
 
 This repository extends vLLM with **PCLB v5.3** (Predictive Copy-Engine / SM-Pull Lookahead Load Balancing), **LPLB**, **Round-Robin Oracle**, **Inkling-FP8 / Hy-4 EPLB integration**, and an **upstream 0-MiB `APIServer` CUDA context leak fix** for `DeepSeek-V4.1-Flash`, together with reproducible open-source PD-disaggregated benchmark suites and harness scripts.
 
