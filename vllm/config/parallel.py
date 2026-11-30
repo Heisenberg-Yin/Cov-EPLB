@@ -38,6 +38,7 @@ ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
 EPLBPolicyOption = Literal["default"]
+EPLBMode = Literal["periodic", "pclb"]
 DCPCommBackend = Literal["ag_rs", "a2a"]
 EPLBCommunicatorBackend = Literal[
     "torch_nccl", "torch_gloo", "torch_xccl", "nixl", "pynccl", "symm_mem"
@@ -59,6 +60,26 @@ All2AllBackend = Literal[
     "flashinfer_nvlink_one_sided",
     "passthrough",
 ]
+
+
+@config
+class PCLBConfig:
+    """Predict-and-correct expert load balancing (EPLBConfig.mode == "pclb")."""
+
+    min_move_tokens: int = Field(default=128, ge=1, le=2**31 - 1)
+    """Smallest per-layer token count the planner and the data-parallel router
+    move to a replica."""
+    swap_cost: int | None = Field(default=None, ge=0, le=2**31 - 1)
+    """Token-equivalent cost of pulling one expert, scaled by the squared cosine
+    similarity of consecutive histograms. None: 320 with tensor-parallel EP, 256
+    with data-parallel EP."""
+    swap_cost_floor: int = Field(default=128, ge=0, le=2**31 - 1)
+    """Lower bound of the swap cost."""
+    forecast_decay: float | None = Field(default=None, ge=0.0, lt=1.0)
+    """Base decay of the per-layer routing-histogram forecast. None: 0.88 with
+    tensor-parallel EP, 0.80 with data-parallel EP."""
+    max_balanced_layers: int | None = Field(default=None, ge=1)
+    """Balance only the first N MoE layers; None balances all."""
 
 
 @config
@@ -100,6 +121,19 @@ class EPLBConfig:
     policy: EPLBPolicyOption = "default"
     """The policy type for expert parallel load balancing (EPLB)."""
 
+    mode: EPLBMode = "periodic"
+    """How experts are rebalanced:
+
+    - "periodic": rearrange experts every `step_interval` steps from the load
+      recorded over the last `window_size` steps.
+    - "pclb": re-place two redundant experts per EP rank on every prefill step
+      (see `pclb`). It needs `enable_eplb`, and `num_redundant_experts` must be
+      unset or twice the EP size; `window_size`, `step_interval`, `use_async`,
+      `policy` and `communicator` are ignored."""
+
+    pclb: PCLBConfig = Field(default_factory=PCLBConfig)
+    """Predict-and-correct settings, used when `mode` is "pclb"."""
+
     communicator: EPLBCommunicatorBackend | None = None
     """
     Backend for EPLB expert weight communication:
@@ -127,9 +161,11 @@ class EPLBConfig:
 
     @model_validator(mode="after")
     def _validate_eplb_config(self) -> Self:
-        if self.use_async and self.policy != "default":
+        # PCLB ignores use_async, policy and communicator.
+        use_async = self.use_async and self.mode != "pclb"
+        if use_async and self.policy != "default":
             raise ValueError("Async EPLB is only supported with the default policy.")
-        if self.use_async and self.communicator in ("torch_nccl", "pynccl"):
+        if use_async and self.communicator in ("torch_nccl", "pynccl"):
             raise ValueError(
                 f"{self.communicator} communicator is incompatible with "
                 "async EPLB due to NCCL multi-stream conflicts. Use "
@@ -620,8 +656,14 @@ class ParallelConfig:
                     f"PCP={self.prefill_context_parallel_size}, "
                     f"DP={self.data_parallel_size}."
                 )
+            if self.eplb_config.mode == "pclb":
+                self._validate_pclb_topology()
 
         if not self.enable_eplb:
+            if self.eplb_config.mode == "pclb":
+                raise ValueError(
+                    "eplb_config.mode='pclb' requires enable_eplb=True (--enable-eplb)."
+                )
             if self.eplb_config.num_redundant_experts not in (None, 0):
                 raise ValueError(
                     "num_redundant_experts is set to "
@@ -649,6 +691,58 @@ class ParallelConfig:
 
         return self
 
+    def _validate_pclb_topology(self) -> None:
+        """Reject deployments the predict-and-correct EPLB kernels cannot run.
+
+        The EP group must be 8 tensor-parallel or 8 data-parallel ranks, the
+        size the kernels are built for, each with two replica slots.
+        """
+        tp = self.tensor_parallel_size
+        dp = self.data_parallel_size
+        ep_size = tp * dp
+        if not current_platform.is_cuda():
+            raise ValueError("eplb_config.mode='pclb' requires a CUDA platform.")
+        if self.pipeline_parallel_size != 1:
+            raise ValueError(
+                "eplb_config.mode='pclb' does not support pipeline parallelism "
+                f"(pipeline_parallel_size={self.pipeline_parallel_size})."
+            )
+        if self.prefill_context_parallel_size != 1:
+            raise ValueError(
+                "eplb_config.mode='pclb' does not support prefill context "
+                "parallelism (prefill_context_parallel_size="
+                f"{self.prefill_context_parallel_size})."
+            )
+        if (tp > 1) == (dp > 1):
+            raise ValueError(
+                "eplb_config.mode='pclb' needs exactly one of "
+                "tensor_parallel_size and data_parallel_size to be greater than "
+                f"1 (got {tp} and {dp})."
+            )
+        if ep_size != 8:
+            raise ValueError(
+                "eplb_config.mode='pclb' needs 8 expert-parallel ranks, the size "
+                f"its kernels are built for (got {ep_size})."
+            )
+        if self.enable_elastic_ep:
+            raise ValueError("eplb_config.mode='pclb' does not support elastic EP.")
+        if self.use_ubatching:
+            raise ValueError(
+                "eplb_config.mode='pclb' does not support dual batch overlap "
+                "(enable_dbo, ubatch_size)."
+            )
+        if self.enable_fault_tolerance:
+            raise ValueError(
+                "eplb_config.mode='pclb' does not support enable_fault_tolerance."
+            )
+        num_redundant_experts = self.eplb_config.num_redundant_experts
+        if num_redundant_experts not in (None, 2 * ep_size):
+            raise ValueError(
+                "eplb_config.mode='pclb' uses two redundant experts per EP rank: "
+                f"leave num_redundant_experts unset or set it to {2 * ep_size} "
+                f"(got {num_redundant_experts})."
+            )
+
     def compute_eplb_num_redundant_experts(self, num_logical_experts: int) -> None:
         """Compute and set num_redundant_experts if not explicitly specified.
 
@@ -670,6 +764,15 @@ class ParallelConfig:
                 * self.prefill_context_parallel_size
                 * self.data_parallel_size
             )
+            if self.eplb_config.mode == "pclb":
+                self.eplb_config.num_redundant_experts = 2 * ep_size
+                logger.info_once(
+                    "PCLB EPLB uses two redundant experts per EP rank: "
+                    "num_redundant_experts=%d (ep_size=%d)",
+                    2 * ep_size,
+                    ep_size,
+                )
+                return
             # Ensure (num_logical_experts + num_redundant_experts) is
             # divisible by ep_size, supporting non-standard ep_size values
             min_redundant = (ep_size - num_logical_experts % ep_size) % ep_size
@@ -1206,7 +1309,11 @@ class ParallelConfig:
                 "backend is mp, uni or external_launcher."
             )
 
-        if self.enable_eplb and self.eplb_config.communicator is None:
+        if (
+            self.enable_eplb
+            and self.eplb_config.mode != "pclb"
+            and self.eplb_config.communicator is None
+        ):
             # Prefer NIXL when available: zero-copy RDMA reads, compatible
             # with both async EPLB and elastic EP.
             # Fallbacks: pynccl for elastic EP (stateless groups need it),
