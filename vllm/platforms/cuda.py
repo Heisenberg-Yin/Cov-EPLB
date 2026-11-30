@@ -736,10 +736,10 @@ class CudaPlatformBase(Platform):
     @cache
     def is_arch_support_pdl(cls) -> bool:
         try:
-            cap = cls.get_device_capability()
-            return cap is not None and cap.major >= 9
+            capability = cls.get_device_capability()
         except Exception:
             return False
+        return capability is not None and capability.major >= 9
 
 
 # NVML utils
