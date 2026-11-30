@@ -12,11 +12,6 @@ import typing
 # modules to ensure that the environment variables are set before any
 # other modules are imported.
 import vllm.env_override  # noqa: F401
-try:
-    from vllm.distributed.pclb import install_from_env as _pclb_install_from_env
-    _pclb_install_from_env()
-except Exception:
-    pass
 
 MODULE_ATTRS = {
     "AsyncEngineArgs": ".engine.arg_utils:AsyncEngineArgs",
