@@ -61,6 +61,7 @@ MAX_K = 4
 MAX_T = 8
 FLAGS = 128
 CE_PLAN_SLOTS = 4
+MID_DONE_SLOTS = 64  # v6.9.2: host-mapped mid flags = [NL landed] + [64 checkpoint-done]
 WATCHDOG_S = 90.0
 GUARD_S = 30.0
 ISSUE_WAIT_S = 240.0
@@ -121,6 +122,10 @@ typedef struct {
   int32_t jit_epoch;
   uint32_t ce_epoch;
   int32_t mutation;
+  int32_t n_layers;     /* > 0: v6.9.2 mid-chunk RANGE job [layer, layer + n_layers) */
+  int32_t done_idx;     /* range job: write mflag[nl + done_idx] = jit_epoch after all copies (-1: none) */
+  uint64_t mflag_host;  /* range job: host addr of host-mapped mid flags [nl + 64] */
+  uint64_t mflag_dev;   /* range job: device addr of the same buffer */
 } pce_job_t;
 
 typedef struct {
@@ -264,6 +269,21 @@ static CUresult fake_stream_query(CUstream s) {
   return 0;
 }
 
+static void force_open_job(const pce_job_t *pj) {
+  if (pj->n_layers > 0) {
+    if (pj->mflag_host) {
+      volatile uint32_t *mf = (volatile uint32_t *)(uintptr_t)pj->mflag_host;
+      for (int li = 0; li < pj->n_layers; li++) {
+        int l = pj->layer + li;
+        if (l >= 0 && l < g_nl) __atomic_store_n(&mf[l], (uint32_t)pj->jit_epoch, __ATOMIC_RELEASE);
+      }
+      if (pj->done_idx >= 0) __atomic_store_n(&mf[g_nl + pj->done_idx], (uint32_t)pj->jit_epoch, __ATOMIC_RELEASE);
+    }
+  } else if (pj->flag_host) {
+    __atomic_store_n((volatile uint32_t *)(uintptr_t)pj->flag_host, pj->ce_epoch, __ATOMIC_RELEASE);
+  }
+}
+
 static int fail(CUresult rc, const char *what) {
   const char *text = "";
   if (!fake && f_error_string) f_error_string(rc, &text);
@@ -275,7 +295,7 @@ static int fail(CUresult rc, const char *what) {
   int64_t iss = __atomic_load_n(&pce_issued, __ATOMIC_ACQUIRE);
   for (int64_t i = iss; i < submitted; i++) {
     const pce_job_t *pj = &ring_jobs[i % RING];
-    __atomic_store_n((volatile uint32_t *)(uintptr_t)pj->flag_host, pj->ce_epoch, __ATOMIC_RELEASE);
+    force_open_job(pj);
   }
   pthread_mutex_unlock(&mu);
   return -1;
@@ -284,7 +304,94 @@ static int fail(CUresult rc, const char *what) {
 #define CHECK(call, what) do { CUresult rc_ = (call); \
   if (rc_) return fail(rc_, what); } while (0)
 
+static int wait_seq(const volatile int32_t *seq_ptr, int32_t want) {
+  int spins = 0;
+  while (__atomic_load_n(seq_ptr, __ATOMIC_ACQUIRE) != want) {
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) return -1;
+    if (__atomic_load_n(&pce_status, __ATOMIC_ACQUIRE)) return -1;
+    if (spins < 256) {
+#if defined(__x86_64__) || defined(__i386__)
+      __builtin_ia32_pause();
+#endif
+      if ((spins & 63) == 63) sched_yield();
+      spins++;
+    } else {
+      pause_us(2);
+    }
+  }
+  return 0;
+}
+
+/* v6.9.2 mid-chunk RANGE job: ONE submit per checkpoint. For every layer in [layer, layer+n_layers):
+   wait o1_plan's ce_seq stamp, issue Zero-SM CE copies ONLY where nc != 0, then stream-write the host-mapped
+   landed flag (mflag[l] = jit_epoch). No-copy layers are never touched by the CPU (GPU wrote/skips them). */
+static int run_range_job(const pce_job_t *j, pce_result_t *r) {
+  memset(r, 0, sizeof *r);
+  r->id = j->id;
+  r->layer = j->layer;
+  r->t_taken = now();
+  const int slot = j->jit_epoch & 3;
+  const volatile int32_t *base = (const volatile int32_t *)(uintptr_t)g_plan_host_base;
+  int total = 0;
+  for (int li = 0; li < j->n_layers; li++) {
+    const int layer = j->layer + li;
+    if (layer < 0 || layer >= g_nl) break;
+    const volatile int32_t *seq_ptr = base + g_ce_seq_off + (int64_t)slot * g_nl + layer;
+    if (wait_seq(seq_ptr, j->jit_epoch)) return -1;
+    if (li == 0) r->t_landed = now();
+    taken_at = now();
+    const volatile int32_t *plan = base + g_ce_plan_off + ((int64_t)slot * g_nl + layer) * 8;
+    int32_t nc[MAX_K], owner[MAX_K], row[MAX_K];
+    int cs = 0;
+    for (int k = 0; k < g_k; k++) {
+      nc[k] = plan[k * 4 + 1];
+      owner[k] = plan[k * 4 + 2];
+      row[k] = plan[k * 4 + 3];
+      if (nc[k] != 0) cs++;
+    }
+    if (cs == 0) continue;
+    const int par2 = (cs == 2) && (g_k == 2) && (g_num_streams >= 2);
+    for (int k = 0; k < g_k; k++) {
+      if (nc[k] == 0) continue;
+      CUstream sk = par2 ? streams[k] : streams[0];
+      int64_t m_base = ((int64_t)layer * g_r + owner[k]) * g_t;
+      int64_t d_base = ((int64_t)layer * g_k + k) * g_t;
+      for (int t = 0; t < g_t; t++) {
+        int64_t nb = g_slot_nb[t];
+        if (nb <= 0) continue;
+        uint64_t src = g_mirror_ptrs[m_base + t] + (uint64_t)row[k] * (uint64_t)nb;
+        uint64_t dst = g_dst_ptrs[d_base + t];
+        CHECK(f_copy((CUdeviceptr)dst, (CUdeviceptr)src, (size_t)nb, sk), "range ce copy");
+        r->copies++;
+        r->bytes += nb;
+      }
+    }
+    if (par2) {
+      CUevent join_ev = chain[chain_next++ % CHAIN];
+      CHECK(f_event_record(join_ev, streams[1]), "range join record");
+      CHECK(f_wait_event(streams[0], join_ev, 0), "range join wait");
+    }
+    if (j->mflag_dev) {
+      CHECK(f_write(streams[0], (CUdeviceptr)(j->mflag_dev + 4ull * (uint64_t)layer), (uint32_t)j->jit_epoch, 0),
+            "range landed write");
+    }
+    total += cs;
+  }
+  if (j->mflag_dev && j->done_idx >= 0) {
+    CHECK(f_write(streams[0], (CUdeviceptr)(j->mflag_dev + 4ull * (uint64_t)(g_nl + j->done_idx)),
+                  (uint32_t)j->jit_epoch, 0), "range done write");
+  }
+  r->copied_slots = total;
+  r->t_issued = now();
+  ring_copied[issuing_index % RING] = total;
+  __atomic_store_n(&pce_issued, issuing_index + 1, __ATOMIC_RELEASE);
+  DBG("range job %lld L%d..%d copied_slots=%d ep=%d", (long long)j->id, j->layer, j->layer + j->n_layers - 1,
+      total, j->jit_epoch);
+  return 0;
+}
+
 static int run_job(const pce_job_t *j, pce_result_t *r) {
+  if (j->n_layers > 0) return run_range_job(j, r);
   memset(r, 0, sizeof *r);
   r->id = j->id;
   r->layer = j->layer;
@@ -515,8 +622,7 @@ static void *guard_loop(void *arg) {
         (tnow - taken_at >= guard_s)) {
       pthread_mutex_lock(&mu);
       for (int64_t i = issued; i < submitted; i++) {
-        const pce_job_t *j = &ring_jobs[i % RING];
-        __atomic_store_n((volatile uint32_t *)(uintptr_t)j->flag_host, j->ce_epoch, __ATOMIC_RELEASE);
+        force_open_job(&ring_jobs[i % RING]);
       }
       pthread_mutex_unlock(&mu);
       snprintf(pce_message, sizeof pce_message,
@@ -718,6 +824,10 @@ class _PceJob(ctypes.Structure):
         ("jit_epoch", ctypes.c_int32),
         ("ce_epoch", ctypes.c_uint32),
         ("mutation", ctypes.c_int32),
+        ("n_layers", ctypes.c_int32),
+        ("done_idx", ctypes.c_int32),
+        ("mflag_host", ctypes.c_uint64),
+        ("mflag_dev", ctypes.c_uint64),
     ]
 
 
@@ -764,7 +874,7 @@ _LIBRARY_LOCK = threading.Lock()
 def _cache_dir() -> str:
     root = (
         os.environ.get("PCLB_CE_CACHE_DIR")
-        or "/dev/shm/ziqi-megaflux-20261122/pclb_ce_cache"
+        or "/dev/shm/ziqi-vllm-pclb/pclb_ce_cache"
     )
     return root
 
@@ -906,6 +1016,10 @@ class PclbCePuller:
             self.plan_dev_addr = self.plan_host_addr
             self.jit_plan_dev = None
             self.jit_plan_full_dev = None
+            self._fake_mflags = (ctypes.c_uint32 * (self.nl + MID_DONE_SLOTS))()
+            self.mflag_host = ctypes.addressof(self._fake_mflags)
+            self.mflag_dev = self.mflag_host
+            self.mid_flags_dev = None
             context = None
         else:
             assert device is not None
@@ -1008,6 +1122,20 @@ class PclbCePuller:
         # Region 0 view [NL * 8] for 100% timeline & SM compatibility
         self.jit_plan_dev = self.jit_plan_full_dev[: self.nl * 8]
 
+        # 3. v6.9.2 host-mapped mid-chunk flags: [NL] landed (GPU o1_plan / CE stream write) + [64] ckpt-done.
+        #    Host-mapped (not device) so guard_loop / fail() can always force them open (no permanent hang).
+        mf_bytes = 4 * (self.nl + MID_DONE_SLOTS)
+        mf_host = ctypes.c_void_p()
+        self._check(alloc(ctypes.byref(mf_host), mf_bytes, 0x1 | 0x2), "cuMemHostAlloc(mid flags)")
+        ctypes.memset(mf_host.value, 0, mf_bytes)
+        mf_dev = ctypes.c_uint64()
+        self._check(get_dev(ctypes.byref(mf_dev), mf_host, 0), "cuMemHostGetDevicePointer(mid flags)")
+        self.mflag_host = mf_host.value
+        self.mflag_dev = mf_dev.value
+        self.mid_flags_dev = torch.as_tensor(
+            _CudaArrayView(self.mflag_dev, (self.nl + MID_DONE_SLOTS,), "<i4"), device=device,
+        )
+
         self._wait_value = drv.cuStreamWaitValue32_v2
         self._wait_value.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint]
         self._wait_value.restype = ctypes.c_int
@@ -1027,6 +1155,8 @@ class PclbCePuller:
         if self.status.value:
             for h in self.inflight:
                 if isinstance(h, tuple):
+                    if len(h) == 3 and h[0] < 0:
+                        continue
                     self.force_flag(h[1], h[2])
                 else:
                     self.force_flag(h.layer, h.ce_epoch)
@@ -1076,6 +1206,10 @@ class PclbCePuller:
         j.jit_epoch = jit_epoch & 0x7FFFFFFF
         j.ce_epoch = ep
         j.mutation = 0
+        j.n_layers = 0
+        j.done_idx = -1
+        j.mflag_host = 0
+        j.mflag_dev = 0
         rc = self.library.pce_submit(self._byref_job, self.collected)
         if rc != 0:
             if rc < 0:
@@ -1086,6 +1220,50 @@ class PclbCePuller:
         self.inflight.append(tup)
         self.submitted = idx + 1
         return tup
+
+    def submit_range(self, layer_lo: int, n_layers: int, ep: int, done_idx: int = -1) -> Optional[tuple[int, int, int]]:
+        """v6.9.2: ONE CE job per mid-chunk checkpoint covering [layer_lo, layer_lo + n_layers).
+        The helper copies only nc != 0 layers and stream-writes host-mapped mflag[l] = ep after each layer's DMA
+        (+ mflag[nl + done_idx] = ep after the whole range). Returns (job_idx, layer_lo, ep) or None if ring full."""
+        if self.submitted - self.collected >= 256:
+            self.poll()
+        self.ce_epoch = (self.ce_epoch % 0x7FFFFFFF) + 1
+        j = self._c_job
+        idx = self.submitted
+        j.id = idx
+        j.ready_evt = 0
+        j.flag_dev = 0
+        j.flag_host = 0
+        j.gate_word = 0
+        j.gate_chunk_bytes = 0
+        j.delay_us = 0
+        j.layer = int(layer_lo)
+        j.jit_epoch = int(ep) & 0x1FFFFFFF
+        j.ce_epoch = self.ce_epoch
+        j.mutation = 0
+        j.n_layers = int(n_layers)
+        j.done_idx = int(done_idx)
+        j.mflag_host = self.mflag_host
+        j.mflag_dev = self.mflag_dev
+        rc = self.library.pce_submit(self._byref_job, self.collected)
+        if rc != 0:
+            if rc < 0:
+                self.raise_if_failed()
+            self.stats.ring_full += 1
+            return None
+        tup = (idx, int(layer_lo), int(ep) & 0x1FFFFFFF)
+        self.inflight.append((-1 - idx, int(layer_lo), int(ep) & 0x1FFFFFFF))
+        self.submitted = idx + 1
+        return tup
+
+    def mflag_addr(self, i: int) -> int:
+        return self.mflag_dev + 4 * int(i)
+
+    def wait_addr_fast(self, stream_ptr: int, dev_addr: int, value: int) -> None:
+        """cuStreamWaitValue32(stream, dev_addr, value, GEQ) on an arbitrary (host-mapped) flag address."""
+        rc = self._wait_value(stream_ptr, dev_addr, int(value) & 0xFFFFFFFF, WAIT_VALUE_GEQ)
+        if rc != 0:
+            raise RuntimeError(f"pclb_ce_pull: cuStreamWaitValue32_v2(addr) failed with CUDA error {rc}")
 
     def wait_issued_fast(self, handle_idx: int, timeout_s: float = ISSUE_WAIT_S) -> int:
         t0 = time.perf_counter()
@@ -1131,6 +1309,10 @@ class PclbCePuller:
         j.jit_epoch = int(jit_epoch & 0x7FFFFFFF)
         j.ce_epoch = ep
         j.mutation = int(self.mutation)
+        j.n_layers = 0
+        j.done_idx = -1
+        j.mflag_host = 0
+        j.mflag_dev = 0
 
         rc = self.library.pce_submit(ctypes.byref(j), self.collected)
         if rc < 0:

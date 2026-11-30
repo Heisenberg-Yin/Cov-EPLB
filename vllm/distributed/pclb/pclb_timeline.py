@@ -22,7 +22,7 @@ from typing import Optional
 import torch
 
 
-_DEFAULT_DIR = "/dev/shm/ziqi-megaflux-20261122/dsa_topk/bench_unified/timelines"
+_DEFAULT_DIR = "/dev/shm/ziqi-vllm-pclb/dsa_topk/bench_unified/timelines"
 
 
 class PclbTimelineRecorder:

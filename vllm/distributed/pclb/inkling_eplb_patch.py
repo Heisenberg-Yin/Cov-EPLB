@@ -236,7 +236,7 @@ def install() -> None:
         import numpy as _np
         import torch.nn.functional as _F
 
-        _DUMP_ROOT = "/dev/shm/ziqi-megaflux-20261122/dsa_topk/norm_dump_inkling"
+        _DUMP_ROOT = "/dev/shm/ziqi-vllm-pclb/dsa_topk/norm_dump_inkling"
         _DONE_FILE = f"{_DUMP_ROOT}/DONE"
         if not _os.path.exists(_DONE_FILE):
             _mot_state = {
@@ -276,7 +276,7 @@ def install() -> None:
                         _mot_state["done"] = True
                         return _orig_fp(self, x)
                     if _mot_state["active_dir"] is None:
-                        for d in sorted(_glob.glob("/dev/shm/ziqi-megaflux-20261122/dsa_topk/vllm_runs/vllm_inkling_ep8_*")):
+                        for d in sorted(_glob.glob("/dev/shm/ziqi-vllm-pclb/dsa_topk/vllm_runs/vllm_inkling_ep8_*")):
                             if _os.path.isdir(d) and not _os.path.exists(f"{d}/CLEAN_OK"):
                                 _mot_state["active_dir"] = d
                                 break
