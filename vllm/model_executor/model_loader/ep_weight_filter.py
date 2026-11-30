@@ -8,7 +8,12 @@ majority of storage I/O for MoE models (experts typically account for
 ~85-90 % of total weight bytes).
 """
 
+from typing import TYPE_CHECKING
+
 import regex as re
+
+if TYPE_CHECKING:
+    from vllm.config.parallel import EPLBMode
 
 # Matches per-expert weight names like ".experts.42.gate_proj.weight".
 # Does NOT match 3D fused-expert names like ".experts.gate_proj.weight"
@@ -70,14 +75,15 @@ def compute_eplb_local_expert_ids(
     num_redundant_experts: int,
     ep_size: int,
     ep_rank: int,
+    mode: "EPLBMode" = "periodic",
 ) -> set[int] | None:
     """Compute the logical expert ids *ep_rank* must load when EPLB is on.
 
     EPLB splits ``num_experts + num_redundant_experts`` physical slots
     linearly across ranks and fills each from the initial physical-to-logical
-    map, so redundant slots can need experts from other ranks' shards.
-    Rebalancing later moves weights GPU-to-GPU, so loading only has to
-    satisfy the initial map.
+    map of the EPLB ``mode``, so redundant slots can need experts from other
+    ranks' shards. Rebalancing later moves weights GPU-to-GPU, so loading only
+    has to satisfy the initial map.
 
     Returns ``None`` when EP is not active (``ep_size <= 1``).
     """
@@ -94,7 +100,7 @@ def compute_eplb_local_expert_ids(
     if local_physical is None:
         return None
     initial_map = EplbState.build_initial_global_physical_to_logical_map(
-        num_experts, num_redundant_experts
+        num_experts, num_redundant_experts, mode
     )
     return {initial_map[p] for p in local_physical}
 
