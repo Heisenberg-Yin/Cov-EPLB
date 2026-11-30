@@ -30,11 +30,13 @@ import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from torch.distributed import ProcessGroup, all_reduce
 
-from vllm.config import ModelConfig, ParallelConfig
+from vllm.config import CUDAGraphMode, ModelConfig, ParallelConfig
+from vllm.config.parallel import EPLBMode
 from vllm.config.utils import compute_hash_cached
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
@@ -60,6 +62,9 @@ from .rebalance_execute import (
     move_from_buffer,
     rearrange_expert_weights_inplace,
 )
+
+if TYPE_CHECKING:
+    from vllm.distributed.eplb.pclb.runtime import PclbLayer, PclbRuntime
 
 logger = init_logger(__name__)
 
@@ -210,9 +215,10 @@ class EplbModelState:
     """
     Device index for the async EPLB worker thread.
     """
-    communicator: EplbCommunicator
+    communicator: EplbCommunicator | None
     """
-    The communicator for expert weight transfers.
+    The communicator for expert weight transfers. None in PCLB mode, which
+    moves weights itself.
     """
     pending_result: AsyncEplbLayerResult | None = None
     """
@@ -230,6 +236,9 @@ class EplbModelState:
     pointers remain stable across CUDA-graph replays.  The router kernel
     indexes this list with ``dbo_current_ubatch_id()``.
     """
+    pclb: "PclbRuntime | None" = None
+    """Predict-and-correct runtime of the model when ``eplb_config.mode`` is
+    ``"pclb"``."""
 
 
 class EplbState:
@@ -239,6 +248,9 @@ class EplbState:
         self.parallel_config = parallel_config
         self.device = device
         self.model_states: dict[str, EplbModelState] = {}
+        self._pclb_runtimes: list[PclbRuntime] = []
+        """PCLB runtimes of the registered models; empty unless the EPLB mode is
+        ``"pclb"``."""
         self.policy: type[AbstractEplbPolicy] = DefaultEplbPolicy
         """
         Selected EPLB algorithm class
@@ -319,9 +331,19 @@ class EplbState:
     def build_initial_global_physical_to_logical_map(
         num_routed_experts: int,
         num_redundant_experts: int,
+        mode: EPLBMode = "periodic",
     ) -> Sequence[int]:
         """Build an initial expert arrangement using the following structure:
         [original routed experts, redundant experts]
+
+        In ``"pclb"`` mode each EP rank instead holds its own experts followed
+        by copies of its first two. Both layouts are the identity without
+        redundant experts.
+
+        Args:
+            num_routed_experts: Number of logical routed experts.
+            num_redundant_experts: Number of redundant physical experts.
+            mode: EPLB mode the layout is built for.
 
         Returns:
             physical_to_logical_map (Sequence[int]): A list of integers,
@@ -329,6 +351,14 @@ class EplbState:
                 that the corresponding physical expert maps to.
 
         """
+        if mode == "pclb" and num_redundant_experts > 0:
+            from vllm.distributed.eplb.pclb.layout import (
+                pclb_initial_physical_to_logical_map,
+            )
+
+            return pclb_initial_physical_to_logical_map(
+                num_routed_experts, num_redundant_experts
+            )
         global_physical_to_logical_map = list(range(num_routed_experts))
         global_physical_to_logical_map += [
             i % num_routed_experts for i in range(num_redundant_experts)
@@ -385,12 +415,20 @@ class EplbState:
     ):
         """Build the initial EPLB state."""
         self.validate_ep_configuration(model)
-        self.is_async = self.parallel_config.eplb_config.use_async
+        eplb_mode = self.parallel_config.eplb_config.mode
+        use_pclb = eplb_mode == "pclb"
+        if use_pclb and model_name is not None:
+            raise ValueError(
+                "eplb_config.mode='pclb' balances only the main model, not "
+                f"{model_name}."
+            )
+        self.is_async = self.parallel_config.eplb_config.use_async and not use_pclb
 
         physical_to_logical_map_list = (
             EplbState.build_initial_global_physical_to_logical_map(
                 model.num_routed_experts,
                 model.num_redundant_experts,
+                eplb_mode,
             )
         )
         physical_to_logical_map = torch.tensor(
@@ -435,7 +473,15 @@ class EplbState:
             dtype=torch.long,
         )
 
-        for i in range(model.num_physical_experts):
+        mapped_physical_experts: Sequence[int] = range(model.num_physical_experts)
+        if use_pclb:
+            # PCLB maps ids itself; any path using the EPLB maps gets the home
+            # slot, the first occurrence of each expert.
+            mapped_physical_experts = [
+                physical_to_logical_map_list.index(e)
+                for e in range(model.num_logical_experts)
+            ]
+        for i in mapped_physical_experts:
             logical_idx = physical_to_logical_map[i]
             logical_to_physical_map[logical_idx, logical_replica_count[logical_idx]] = i
             logical_replica_count[logical_idx] += 1
@@ -477,7 +523,9 @@ class EplbState:
             device=self.device,
         )
         expert_load_pass = expert_load_pass_buffer[:, : model.num_physical_experts]
-        self.expert_load_window_size = self.parallel_config.eplb_config.window_size
+        self.expert_load_window_size = (
+            0 if use_pclb else self.parallel_config.eplb_config.window_size
+        )
         expert_load_window = torch.zeros(
             (
                 self.expert_load_window_size,
@@ -506,6 +554,14 @@ class EplbState:
             for _ in range(num_ubatches)
         ]
 
+        pclb = None
+        if use_pclb:
+            from vllm.distributed.eplb.pclb.runtime import PclbRuntime
+
+            # Moves the expert weights, so it runs before set_eplb_state takes
+            # views of them.
+            pclb = PclbRuntime(model, self.parallel_config, self.device)
+
         model.set_eplb_state(
             expert_load_pass_buffer,
             logical_to_physical_map,
@@ -513,22 +569,28 @@ class EplbState:
         )
         self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
 
-        backend = self.parallel_config.eplb_config.communicator
-        assert backend is not None, (
-            "EPLB communicator backend must be set by ParallelConfig"
-        )
-        expert_buffer = (
-            None
-            if backend == "symm_mem"
-            else [torch.empty_like(w) for w in model.expert_weights[0]]
-        )
-        communicator = create_eplb_communicator(
-            group_coordinator=get_eplb_group(),
-            backend=backend,
-            expert_weights=model.expert_weights,
-            expert_buffer=expert_buffer,
-        )
-        expert_buffer = communicator.owned_expert_buffer or expert_buffer
+        communicator: EplbCommunicator | None = None
+        expert_buffer: list[torch.Tensor] | None = []
+        if pclb is not None:
+            pclb.attach(model)
+            self._pclb_runtimes.append(pclb)
+        else:
+            backend = self.parallel_config.eplb_config.communicator
+            assert backend is not None, (
+                "EPLB communicator backend must be set by ParallelConfig"
+            )
+            expert_buffer = (
+                None
+                if backend == "symm_mem"
+                else [torch.empty_like(w) for w in model.expert_weights[0]]
+            )
+            communicator = create_eplb_communicator(
+                group_coordinator=get_eplb_group(),
+                backend=backend,
+                expert_weights=model.expert_weights,
+                expert_buffer=expert_buffer,
+            )
+            expert_buffer = communicator.owned_expert_buffer or expert_buffer
         assert expert_buffer is not None
 
         model_state = EplbModelState(
@@ -552,6 +614,7 @@ class EplbState:
             device_index=self.device_index,
             communicator=communicator,
             num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
+            pclb=pclb,
         )
         self.model_states[model_config.compute_hash()] = model_state
 
@@ -560,9 +623,12 @@ class EplbState:
         model_config: ModelConfig,
         num_unpadded_tokens: int,
         ubatch_slices: list | None = None,
+        *,
+        num_tokens_across_dp: torch.Tensor | None = None,
+        cudagraph_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
         """Fill the per-[u]batch ``num_unpadded_tokens`` tensors before a
-        forward pass.
+        forward pass, or begin the PCLB step in PCLB mode.
 
         Args:
             model_config: Identifies which ``EplbModelState`` to update.
@@ -571,10 +637,22 @@ class EplbState:
             ubatch_slices: When DBO is active, a list of
                 ``UBatchSlice`` objects describing each micro-batch's
                 token range.  When ``None``, only ``tensors[0]`` is filled.
+            num_tokens_across_dp: Token counts of all DP ranks for this step
+                as agreed by the DP sync (CPU tensor), or ``None`` without it.
+            cudagraph_mode: CUDA graph mode the forward pass runs in.
 
         """
         model_state = self.model_states.get(compute_hash_cached(model_config))
-        if model_state is None or model_state.num_unpadded_tokens_tensors is None:
+        if model_state is None:
+            return
+        if model_state.pclb is not None:
+            model_state.pclb.begin_step(
+                num_unpadded_tokens,
+                num_tokens_across_dp=num_tokens_across_dp,
+                cudagraph_mode=cudagraph_mode,
+            )
+            return
+        if model_state.num_unpadded_tokens_tensors is None:
             return
         tensors = model_state.num_unpadded_tokens_tensors
         if ubatch_slices is None:
@@ -588,6 +666,15 @@ class EplbState:
                 val = max(0, min(num_unpadded_tokens, ts.stop) - ts.start)
                 tensors[i].fill_(val)
 
+    def quiesce(self) -> None:
+        """Make the current stream wait for in-flight PCLB expert copies.
+
+        Call before synchronizing the device or freeing cached memory outside
+        a forward pass. A no-op unless the EPLB mode is ``"pclb"``.
+        """
+        for pclb in self._pclb_runtimes:
+            pclb.quiesce()
+
     def step(
         self,
         is_dummy: bool = False,
@@ -595,6 +682,9 @@ class EplbState:
         log_stats: bool = False,
     ) -> None:
         """Step the EPLB state.
+
+        In PCLB mode, which rebalances inside the forward pass, this only logs
+        the PCLB counters when `log_stats` is set.
 
         Args:
             is_dummy (bool): If `True`, this is a dummy step and the load
@@ -613,6 +703,11 @@ class EplbState:
             - `balancedness`: The ratio of average load to maximum load.
 
         """
+        if self._pclb_runtimes:
+            if log_stats:
+                for pclb in self._pclb_runtimes:
+                    pclb.log_stats()
+            return
         ep_group = get_ep_group().device_group
         if is_dummy:
             # Do not record load metrics for dummy steps
@@ -986,6 +1081,7 @@ class EplbState:
                         )
 
                 if not skip_rearrange:
+                    assert eplb_model_state.communicator is not None
                     # Update expert weights
                     rearrange_expert_weights_inplace(
                         eplb_model_state.physical_to_logical_map,
@@ -1263,6 +1359,8 @@ class EplbLayerState:
     Reference to the parent :class:`EplbModelState`'s tensor list so the
     router can read the correct per-[u]batch unpadded token count.
     """
+    pclb: "PclbLayer | None" = None
+    """PCLB handle of this layer; when set, it maps the ids instead of EPLB."""
 
     def set_layer_state(
         self,
