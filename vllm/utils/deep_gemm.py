@@ -15,6 +15,7 @@ from collections.abc import Callable
 from enum import Enum
 from typing import Any, NoReturn
 
+import regex as re
 import torch
 
 import vllm.envs as envs
@@ -25,6 +26,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_deep_gemm
 from vllm.utils.math_utils import cdiv
+from vllm.utils.platform_utils import cuda_is_initialized
 
 # Model type -> Blackwell device capability families to auto-disable DeepGemm on.
 _DEEPGEMM_BLACKWELL_EXCLUDED_MODEL_TYPES: dict[str, tuple[int, ...]] = {
@@ -846,31 +848,49 @@ def fp8_fp4_paged_mqa_logits(
     )
 
 
+_SPARSE_MQA_SYMBOLS = (
+    "fp8_fp4_sparse_mqa_logits",
+    "fp8_fp4_paged_sparse_mqa_logits",
+    "get_sparse_mqa_logits_metadata",
+    "get_paged_sparse_mqa_logits_metadata",
+)
+
+
+def _deep_gemm_source_exports(names: tuple[str, ...]) -> bool | None:
+    """Whether every name in ``names`` appears in the ``__init__.py`` of the
+    package ``_import_deep_gemm`` would pick, read without importing it.
+
+    Returns None if that source cannot be read.
+    """
+    for module_name in ("deep_gemm", "vllm.third_party.deep_gemm"):
+        try:
+            spec = importlib.util.find_spec(module_name)
+        except (ImportError, ValueError):
+            return None
+        if spec is None:
+            continue
+        if spec.origin is None or not spec.origin.endswith(".py"):
+            return None
+        try:
+            with open(spec.origin, encoding="utf-8") as f:
+                source = f.read()
+        except (OSError, UnicodeDecodeError):
+            return None
+        return all(re.search(rf"\b{name}\b", source) for name in names)
+    return False
+
+
 def has_deep_gemm_sparse_mqa() -> bool:
     """Whether the installed DeepGEMM provides the sparse-indexer kernels
     (``fp8_fp4_(paged_)sparse_mqa_logits``, added in DeepGEMM 2.8, SM100-only).
-    Checks module source via importlib.util.find_spec before _lazy_init() so
-    non-worker processes (e.g., APIServer) do not initialize a CUDA context."""
-    if _fp8_fp4_sparse_mqa_logits_impl is None:
-        if not has_deep_gemm():
-            return False
-        for pkg in ("deep_gemm", "vllm.third_party.deep_gemm"):
-            spec = importlib.util.find_spec(pkg)
-            if spec is not None and spec.origin and os.path.isfile(spec.origin):
-                try:
-                    with open(spec.origin, encoding="utf-8", errors="ignore") as f:
-                        src = f.read()
-                    return all(
-                        sym in src
-                        for sym in (
-                            "fp8_fp4_sparse_mqa_logits",
-                            "fp8_fp4_paged_sparse_mqa_logits",
-                            "get_sparse_mqa_logits_metadata",
-                            "get_paged_sparse_mqa_logits_metadata",
-                        )
-                    )
-                except Exception:
-                    break
+
+    Before CUDA is initialized (e.g. API-server config validation), this reads
+    the DeepGEMM source, since initializing DeepGEMM creates a CUDA context.
+    """
+    if _fp8_fp4_sparse_mqa_logits_impl is None and not cuda_is_initialized():
+        exported = _deep_gemm_source_exports(_SPARSE_MQA_SYMBOLS)
+        if exported is not None:
+            return exported
     _lazy_init()
     return (
         _fp8_fp4_sparse_mqa_logits_impl is not None
