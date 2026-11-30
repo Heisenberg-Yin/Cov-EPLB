@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -uo pipefail
-BU="/dev/shm/ziqi-megaflux-20261122/dsa_topk/bench_unified"
+BU="/dev/shm/ziqi-vllm-pclb/dsa_topk/bench_unified"
 PD_MANIFEST="/var/tmp/ziqi_pd_datasets/manifest_pd_large.json"
-PD_ROOT="/dev/shm/ziqi-megaflux-20261122/dsa_topk/vllm_runs_pd_large"
+PD_ROOT="/dev/shm/ziqi-vllm-pclb/dsa_topk/vllm_runs_pd_large"
 TC_PD="/var/tmp/ziqi_pd_datasets/tok_cache"
 mkdir -p "$PD_ROOT" "$TC_PD"
 

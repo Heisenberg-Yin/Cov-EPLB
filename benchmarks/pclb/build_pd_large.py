@@ -23,7 +23,7 @@ from transformers import AutoTokenizer
 DS_TOK_PATH = "/data01/home/ziqi.yin/models/DeepSeek-V4.1-Flash"
 RAW_DIR = Path("/var/tmp/ziqi_pd_datasets/raw")
 TOK_DIR = Path("/var/tmp/ziqi_pd_datasets/tokens")
-LBV2_PATH = Path("/dev/shm/ziqi-megaflux-20261122/public_datasets/longbench_v2.json")
+LBV2_PATH = Path("/dev/shm/ziqi-vllm-pclb/public_datasets/longbench_v2.json")
 OUT_MANIFEST = Path("/var/tmp/ziqi_pd_datasets/manifest_pd_large.json")
 
 TARGET_TOKS = {

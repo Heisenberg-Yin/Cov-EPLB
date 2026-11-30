@@ -19,8 +19,8 @@ MAX_SUITE_RETRIES=${MAX_SUITE_RETRIES:-5}
 for _kv in $EXTRA_ENV; do export "$_kv"; done
 
 PY="/data01/home/ziqi.yin/vllm-pr65920-20261105/venv/bin/python"
-BU="/dev/shm/ziqi-megaflux-20261122/dsa_topk/bench_unified"
-OUT_ROOT=${OUT_ROOT:-"/dev/shm/ziqi-megaflux-20261122/dsa_topk/vllm_runs"}
+BU="/dev/shm/ziqi-vllm-pclb/dsa_topk/bench_unified"
+OUT_ROOT=${OUT_ROOT:-"/dev/shm/ziqi-vllm-pclb/dsa_topk/vllm_runs"}
 MANIFEST=${MANIFEST:-"$BU/manifest.json"}
 OUT="$OUT_ROOT/$TAG"
 LOGDIR="$OUT/logs"
@@ -86,7 +86,7 @@ case "$MODEL" in
   dsv41)      MODEL_PATH="/data01/home/ziqi.yin/models/DeepSeek-V4.1-Flash"; TP_SIZE="${VLLM_TP_OVERRIDE:-1}"; DP_SIZE="${VLLM_DP_OVERRIDE:-$EP}"; MAX_NUM_SEQS="${VLLM_MAX_NUM_SEQS_OVERRIDE:-256}"; MODEL_EXTRA_ARGS="--moe-backend ${VLLM_MOE_BACKEND_OVERRIDE:-deep_gemm_mega_moe}" ;;
   glm53flash) MODEL_PATH="/data03/phil.shen/glm53_flash/hf_fp8"; MODEL_EXTRA_ARGS="--moe-backend deep_gemm"; FORCE_FP8_DG=1 ;;
   hy4)
-    MODEL_PATH="/dev/shm/ziqi-megaflux-20261122/hy4_text"
+    MODEL_PATH="/dev/shm/ziqi-vllm-pclb/hy4_text"
     TP_SIZE="${VLLM_TP_OVERRIDE:-1}"
     DP_SIZE="${VLLM_DP_OVERRIDE:-$EP}"
     MAX_MODEL_LEN=135168
@@ -208,7 +208,7 @@ export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:False"
 export VLLM_USE_BREAKABLE_CUDAGRAPH=0
 export VLLM_TRITON_COMPAT=1
 export VLLM_FORCE_FP8_DEEPGEMM="$FORCE_FP8_DG"
-export TMPDIR="/dev/shm/ziqi-megaflux-20261122/dsa_topk/sgl_tmp"
+export TMPDIR="/dev/shm/ziqi-vllm-pclb/dsa_topk/sgl_tmp"
 export DG_JIT_CACHE_DIR="$TMPDIR/deep_gemm_cache"
 export XDG_CACHE_HOME="$TMPDIR/cache"
 export TRITON_CACHE_DIR="$TMPDIR/triton_cache"
@@ -218,7 +218,7 @@ export FLASHINFER_WORKSPACE_BASE="$TMPDIR/flashinfer"
 export TORCH_EXTENSIONS_DIR="$TMPDIR/torch_ext"
 export CUDA_CACHE_PATH="$TMPDIR/cuda_cache"
 export HF_HOME="$TMPDIR/hf_home"
-export PYTHONPATH="/dev/shm/ziqi-megaflux-20261122/vllm-pclb:/dev/shm/ziqi-megaflux-20261122/dsa_topk/sglang-jit/python:${PYTHONPATH:-}"
+export PYTHONPATH="/dev/shm/ziqi-vllm-pclb/vllm-pclb:/dev/shm/ziqi-vllm-pclb/dsa_topk/sglang-jit/python:${PYTHONPATH:-}"
 mkdir -p "$TMPDIR" "$DG_JIT_CACHE_DIR" "$XDG_CACHE_HOME" "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$VLLM_CACHE_ROOT" "$FLASHINFER_WORKSPACE_BASE" "$TORCH_EXTENSIONS_DIR" "$CUDA_CACHE_PATH" "$HF_HOME"
 for kv in $BL_ENV $EXTRA_ENV; do export "$kv"; done
 

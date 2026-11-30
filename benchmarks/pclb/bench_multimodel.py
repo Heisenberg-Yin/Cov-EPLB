@@ -28,7 +28,7 @@ import numpy as np
 
 DS_TOKENIZER_PATH = "/data01/home/ziqi.yin/models/DeepSeek-V4.1-Flash"
 TOK_CACHE_ROOT = Path(
-    os.environ.get("BENCH_TOK_CACHE_ROOT", "/dev/shm/ziqi-megaflux-20261122/dsa_topk/bench_unified/tok_cache")
+    os.environ.get("BENCH_TOK_CACHE_ROOT", "/dev/shm/ziqi-vllm-pclb/dsa_topk/bench_unified/tok_cache")
 )
 ADMIN_KEY = os.environ.get("ADMIN_API_KEY", "mf-local-admin")
 
@@ -248,78 +248,87 @@ async def send_req_vllm(session, base, item, ids, dp_rank, max_new_tokens, strea
     )
     if stream:
         body["stream_options"] = {"include_usage": True}
-    t_send = time.perf_counter()
-    t_first = None
-    ct = 0
-    try:
-        async with session.post(
-            base + "/v1/completions", json=body, timeout=aiohttp.ClientTimeout(total=1800)
-        ) as r:
-            if r.status != 200:
-                return dict(
-                    req_id=item["req_id"], domain=item["domain"], wave=item["wave"],
-                    dp_rank=dp_rank, length=len(ids), http=r.status, error=(await r.text())[:300],
-                )
-            if not stream:
-                js = await r.json()
+    for _attempt in range(2):
+        t_send = time.perf_counter()
+        t_first = None
+        ct = 0
+        try:
+            async with session.post(
+                base + "/v1/completions", json=body, timeout=aiohttp.ClientTimeout(total=1800)
+            ) as r:
+                if r.status != 200:
+                    return dict(
+                        req_id=item["req_id"], domain=item["domain"], wave=item["wave"],
+                        dp_rank=dp_rank, length=len(ids), http=r.status, error=(await r.text())[:300],
+                    )
+                if not stream:
+                    js = await r.json()
+                    t_done = time.perf_counter()
+                    usage = js.get("usage") or {}
+                    return dict(
+                        req_id=item["req_id"], domain=item["domain"], wave=item["wave"],
+                        dp_rank=dp_rank, length=len(ids), http=200,
+                        t_send_rel=round(t_send - t_wave0, 5),
+                        t_done_rel=round(t_done - t_wave0, 5),
+                        ttft_s=round(t_done - t_send, 5),
+                        wall_s=round(t_done - t_send, 5),
+                        prompt_tokens=usage.get("prompt_tokens", len(ids)),
+                        completion_tokens=usage.get("completion_tokens", max_new_tokens),
+                    )
+                buf = b""
+                usage = {}
+                async for chunk in r.content.iter_any():
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        line = line.strip()
+                        if not line or not line.startswith(b"data:"):
+                            continue
+                        payload = line[5:].strip()
+                        if payload == b"[DONE]":
+                            continue
+                        try:
+                            js = json.loads(payload)
+                        except json.JSONDecodeError:
+                            continue
+                        if js.get("usage"):
+                            usage = js["usage"]
+                        choices = js.get("choices") or []
+                        if choices and choices[0].get("text") is not None:
+                            ct += 1
+                            if t_first is None:
+                                t_first = time.perf_counter()
                 t_done = time.perf_counter()
-                usage = js.get("usage") or {}
+                if t_first is None:
+                    t_first = t_done
+                comp_toks = usage.get("completion_tokens") or ct or max_new_tokens
+                dec_s = max(t_done - t_first, 1e-6)
                 return dict(
                     req_id=item["req_id"], domain=item["domain"], wave=item["wave"],
                     dp_rank=dp_rank, length=len(ids), http=200,
                     t_send_rel=round(t_send - t_wave0, 5),
+                    t_first_rel=round(t_first - t_wave0, 5),
                     t_done_rel=round(t_done - t_wave0, 5),
-                    ttft_s=round(t_done - t_send, 5),
+                    ttft_s=round(t_first - t_send, 5),
+                    decode_s=round(dec_s, 5),
                     wall_s=round(t_done - t_send, 5),
+                    step_ms=round(dec_s * 1000.0 / max(comp_toks - 1, 1), 4),
                     prompt_tokens=usage.get("prompt_tokens", len(ids)),
-                    completion_tokens=usage.get("completion_tokens", max_new_tokens),
+                    completion_tokens=comp_toks,
                 )
-            buf = b""
-            usage = {}
-            async for chunk in r.content.iter_any():
-                buf += chunk
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    line = line.strip()
-                    if not line or not line.startswith(b"data:"):
-                        continue
-                    payload = line[5:].strip()
-                    if payload == b"[DONE]":
-                        continue
-                    try:
-                        js = json.loads(payload)
-                    except json.JSONDecodeError:
-                        continue
-                    if js.get("usage"):
-                        usage = js["usage"]
-                    choices = js.get("choices") or []
-                    if choices and choices[0].get("text") is not None:
-                        ct += 1
-                        if t_first is None:
-                            t_first = time.perf_counter()
-            t_done = time.perf_counter()
-            if t_first is None:
-                t_first = t_done
-            comp_toks = usage.get("completion_tokens") or ct or max_new_tokens
-            dec_s = max(t_done - t_first, 1e-6)
+        except aiohttp.ServerDisconnectedError as e:
+            if _attempt == 0 and ct == 0:
+                await asyncio.sleep(0.05)
+                continue
             return dict(
                 req_id=item["req_id"], domain=item["domain"], wave=item["wave"],
-                dp_rank=dp_rank, length=len(ids), http=200,
-                t_send_rel=round(t_send - t_wave0, 5),
-                t_first_rel=round(t_first - t_wave0, 5),
-                t_done_rel=round(t_done - t_wave0, 5),
-                ttft_s=round(t_first - t_send, 5),
-                decode_s=round(dec_s, 5),
-                wall_s=round(t_done - t_send, 5),
-                step_ms=round(dec_s * 1000.0 / max(comp_toks - 1, 1), 4),
-                prompt_tokens=usage.get("prompt_tokens", len(ids)),
-                completion_tokens=comp_toks,
+                dp_rank=dp_rank, length=len(ids), http=None, error=repr(e),
             )
-    except Exception as e:
-        return dict(
-            req_id=item["req_id"], domain=item["domain"], wave=item["wave"],
-            dp_rank=dp_rank, length=len(ids), http=None, error=repr(e),
-        )
+        except Exception as e:
+            return dict(
+                req_id=item["req_id"], domain=item["domain"], wave=item["wave"],
+                dp_rank=dp_rank, length=len(ids), http=None, error=repr(e),
+            )
 
 
 def pct(vals, p):
@@ -465,7 +474,7 @@ async def main_async(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--manifest", default="/dev/shm/ziqi-megaflux-20261122/dsa_topk/bench_unified/manifest.json")
+    ap.add_argument("--manifest", default="/dev/shm/ziqi-vllm-pclb/dsa_topk/bench_unified/manifest.json")
     ap.add_argument("--base-url", default="http://127.0.0.1:30000")
     ap.add_argument("--engine", choices=["sglang", "vllm"], default="sglang")
     ap.add_argument("--model-path", default="")
