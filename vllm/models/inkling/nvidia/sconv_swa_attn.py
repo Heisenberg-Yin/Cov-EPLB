@@ -6,12 +6,13 @@ Each decoder layer owns one ``InklingConvState`` (an ``AttentionLayerBase``) tha
 emits a single ``SlidingWindowSpec`` for the layer's 4 sconv streams (K, V,
 attn-output, mlp-output), packed head-major into one block:
 
-    H = num_kv_heads (per-rank), N = block_size = sconv_kernel_size,
+    H = num_kv_heads (per-rank), N = block_size,
     D = head_dim(K) + head_dim(V) + hidden/H(attn) + hidden/H(mlp)
 
 ``D`` is TP-invariant; per rank we store ``H/TP`` heads of width ``D``. The conv
-reads/writes this cache out-of-band via a custom backend; the (smaller) conv page
-is padded up to the uniform attention page by ``unify_kv_cache_spec_page_size``.
+reads/writes this cache out-of-band via a custom backend. The spec asks for
+``N = sconv_kernel_size``; ``unify_kv_cache_spec_page_size`` scales ``N`` up
+when the (smaller) conv page must match the uniform attention page.
 """
 
 from __future__ import annotations
@@ -151,8 +152,8 @@ class InklingConvState(nn.Module, AttentionLayerBase):
         hidden_per_head = hidden_size // num_kv_heads
         # Packed per-head width: K + V + attn-output chunk + mlp-output chunk,
         # padded to a power of two so every layer's conv page is the same size
-        # and an exact multiple of the attention page (the page unifier then
-        # scales attention block sizes instead of padding).
+        # and divides or is a multiple of the attention page (the page unifier
+        # then scales block sizes instead of padding).
         raw_head_size = 2 * head_dim + 2 * hidden_per_head
         self.head_size = 1 << (raw_head_size - 1).bit_length()
         self.sliding_window = kernel_size
@@ -179,12 +180,18 @@ class InklingConvState(nn.Module, AttentionLayerBase):
 
     def forward(self): ...
 
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        super().bind_kv_cache(kv_cache)
+        # [num_blocks, H, N, D]: the page unifier may have scaled N up from the
+        # spec's sconv_kernel_size, so the conv kernels index with the bound N.
+        self.block_size = kv_cache.shape[2]
+
     def get_attn_backend(self) -> type[AttentionBackend]:
         return InklingSconvBackend
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         return SlidingWindowSpec(
-            block_size=self.block_size,
+            block_size=self.sliding_window,  # kernel size, before page unification
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_size,
             head_size_v=0,  # all 4 streams packed into head_size
