@@ -2,6 +2,7 @@
 # Bulletproof v2 Universal vLLM 0.33 Multi-Model EP8 / EP4 Arm Runner (host venv: vllm-pr65920-20261105).
 # Enforces STRICT exclusive 8-GPU ownership before and throughout every single benchmark suite!
 # If a transient foreign GPU job appears, waits cleanly and retries ONLY the affected suite without reloading 475GB weights.
+# Optional CPU pinning via BENCH_WORKER_CPUS / BENCH_FRONTEND_CPUS (unset by default); see cpu_pinning.sh.
 set -uo pipefail
 
 MODEL=${MODEL:?MODEL required}
@@ -110,6 +111,11 @@ case "$MODEL" in
   *) echo "Unknown MODEL=$MODEL" >&2; exit 2 ;;
 esac
 
+# shellcheck source=cpu_pinning.sh
+source "$(dirname "${BASH_SOURCE[0]}")/cpu_pinning.sh"
+bench_pin_validate "$TP_SIZE" "$DP_SIZE" || exit 2
+bench_pin_frontend || exit 2
+
 wait_for_exclusive_gpus "" "$TAG:prelaunch" || exit 77
 
 VLLM_ARGS=(
@@ -172,11 +178,14 @@ if [ -n "$EXTRA_ARGS" ]; then
   # shellcheck disable=SC2206
   VLLM_ARGS+=($EXTRA_ARGS)
 fi
+# shellcheck disable=SC2207
+VLLM_ARGS+=($(bench_pin_vllm_args))
 
 SL="$LOGDIR/$TAG.server.log"
 SPID=""
 WPID=""
 cleanup() {
+  bench_pin_workers_stop
   if [ -n "$WPID" ]; then
     kill "$WPID" 2>/dev/null || true
     wait "$WPID" 2>/dev/null || true
@@ -226,6 +235,7 @@ echo "[$(ts)] Launching vLLM $TAG (MODEL=$MODEL BASELINE=$BASELINE EP=$EP TP=$TP
 T0=$(date +%s)
 setsid "$PY" -m vllm.entrypoints.openai.api_server "${VLLM_ARGS[@]}" > "$SL" 2>&1 &
 SPID=$!
+bench_pin_workers_start "$SPID"
 
 ready=0
 while true; do
@@ -241,6 +251,7 @@ while true; do
 done
 echo "[$(ts)] READY vLLM $TAG in $(( $(date +%s) - T0 ))s! Active GPU compute apps:"
 nvidia-smi -i "$GPUS" --query-compute-apps=gpu_bus_id,pid,process_name,used_memory --format=csv,noheader
+bench_pin_workers_verify "$SPID" || exit 4
 
 # Wait for 100% exclusive 8 GPUs before running sanity / suites (never waste 9-min reload for a 20s transient pytest!)
 wait_for_exclusive_gpus "$SPID" "$TAG:ready" || exit 78
