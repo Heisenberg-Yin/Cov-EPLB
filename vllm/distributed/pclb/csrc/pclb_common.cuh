@@ -63,6 +63,25 @@ __device__ __forceinline__ void st_rel_sys(int32_t* p, int32_t v) {
   asm volatile("st.release.sys.global.s32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
 }
 
+// ---- v6.9.2 Lock-Free Commit-If-Landed mid-chunk replica protocol (shared by pclb_mid_la & single_v5 router) ----
+// Local per-layer state word cst[l] = (ep << 2) | code, ep in [1, 2^29):
+//   code 1 = VETO (router(l-1) snapshotted before o1_plan(l) planned -> o1_plan(l) aborts)
+//   code 2 = PLANNED_COPY (own slot DMA pending / landed via host-mapped landed[l] >= ep)
+//   code 3 = PLANNED_NOCOPY (own slot table change without DMA, or no own change)
+// NVLink board snapshot per layer (4 words, written by router(l-1), read by router(l) of every rank after
+// the per-layer TP all-reduce): [0]=(ep<<2)|snap_code (1=VETO, 2=READY, 3=INFLIGHT), [1]=chg_bits|(copy_bits<<4),
+// [2]=raw_new slot0, [3]=raw_new slot1. Located after the mid_la Top-2k region (64 + 80*kE + NL words).
+constexpr int kMidCommitBase = 64;
+constexpr int kMidCommitHistWords = 80;  // kMidSlots(2) * kMidMaxTgt(20) * 2
+constexpr int32_t kCstVeto = 1, kCstPlannedCopy = 2, kCstPlannedNoCopy = 3;
+constexpr int32_t kSnapVeto = 1, kSnapReady = 2, kSnapInflight = 3;
+
+template <int kE>
+__device__ __forceinline__ int64_t mid_commit_snap_off(int32_t num_layers, int32_t layer) {
+  return kHdr + kMidCommitBase + static_cast<int64_t>(kMidCommitHistWords) * kE + num_layers +
+         static_cast<int64_t>(layer) * 4;
+}
+
 __device__ __forceinline__ uint64_t read_globaltimer_ns() {
   uint64_t t;
   asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
@@ -138,7 +157,8 @@ __device__ __forceinline__ void conf_sparse_matvec_add(
     int32_t* __restrict__ sG,
     int tid,
     int warp,
-    int lane) {
+    int lane,
+    const int32_t* __restrict__ conf_far_p = nullptr) {
   for (int e = tid; e < kE; e += kBlock) sOut[e] = 0;
   __syncthreads();
   int64_t w_tail = 0;
@@ -160,7 +180,10 @@ __device__ __forceinline__ void conf_sparse_matvec_add(
   for (int w = 0; w < static_cast<int>(kWarps); ++w) tail_tot += sWarpTail[w];
   const int64_t tail_per_e = tail_tot / kE;
   for (int e = tid; e < kE; e += kBlock) {
-    const int64_t val = static_cast<int64_t>(sOut[e]) + tail_per_e;
+    const int64_t te = (conf_far_p != nullptr)
+                           ? ((tail_tot * static_cast<int64_t>(conf_far_p[e])) >> kConfQBits)
+                           : tail_per_e;
+    const int64_t val = static_cast<int64_t>(sOut[e]) + te;
     const int64_t add = (val >= 0) ? ((val + (kConfQ >> 1)) >> kConfQBits)
                                    : -(((-val) + (kConfQ >> 1)) >> kConfQBits);
     const int64_t g = static_cast<int64_t>(sG[e]) + add;
@@ -198,7 +221,9 @@ __device__ __forceinline__ void form_predicted_G(
     int32_t count_mode,
     int tid,
     int warp,
-    int lane) {
+    int lane,
+    const int32_t* __restrict__ conf_far_p = nullptr,
+    const int32_t* __restrict__ sLayerScale = nullptr) {
   static_assert(kE % 32 == 0, "kE must be divisible by 32");
   constexpr int kPerLane = kE / 32;
 
@@ -396,7 +421,7 @@ __device__ __forceinline__ void form_predicted_G(
       __syncthreads();
     }
     if (conf_S != nullptr && conf_tail != nullptr) {
-      conf_sparse_matvec_add<kE>(sCSum, conf_S, conf_tail, sBuf[0], sWarpTail, sG, tid, warp, lane);
+      conf_sparse_matvec_add<kE>(sCSum, conf_S, conf_tail, sBuf[0], sWarpTail, sG, tid, warp, lane, conf_far_p);
     } else {
       for (int e = tid; e < kE; e += kBlock) {
         const int64_t g = static_cast<int64_t>(sG[e]) + static_cast<int64_t>(sCSum[e]);
@@ -416,7 +441,7 @@ __device__ __forceinline__ void form_predicted_G(
 #pragma unroll
         for (int r = 0; r < kR; ++r) {
           if (sState[r] != kPred) continue;
-          const int64_t sc = static_cast<int64_t>(sHdr[r][kScale]);
+          const int64_t sc = static_cast<int64_t>((sLayerScale != nullptr && sLayerScale[r] > 0) ? sLayerScale[r] : sHdr[r][kScale]);
           ct += (sc * static_cast<int64_t>(sC[r][e])) >> kScaleBits;
           cn += (sc * static_cast<int64_t>(sBuf[r][e])) >> kScaleBits;
         }
@@ -457,7 +482,7 @@ __device__ __forceinline__ void form_predicted_G(
     }
     __syncthreads();
     if (conf_S != nullptr && conf_tail != nullptr) {
-      conf_sparse_matvec_add<kE>(sCSum, conf_S, conf_tail, sBuf[0], sWarpTail, sG, tid, warp, lane);
+      conf_sparse_matvec_add<kE>(sCSum, conf_S, conf_tail, sBuf[0], sWarpTail, sG, tid, warp, lane, conf_far_p);
     }
   } else {
     bool need_d = false;
