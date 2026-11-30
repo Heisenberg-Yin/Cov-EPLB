@@ -622,6 +622,7 @@ class MoERunner(MoERunnerInterface):
         )
 
         if self.routed_experts.quant_method.is_monolithic:
+            assert self.router.eplb_state is None or self.router.eplb_state.pclb is None
             # Monolithic kernels: pass router_logits to routed_experts
             router_logits = self.router.prepare_monolithic_logits(router_logits)
             fused_out = self.routed_experts.forward_monolithic(
@@ -645,6 +646,9 @@ class MoERunner(MoERunnerInterface):
                 shared_experts=self._shared_experts,
                 shared_experts_input=shared_experts_input,
             )
+            eplb_state = self.router.eplb_state
+            if eplb_state is not None and (pclb := eplb_state.pclb) is not None:
+                pclb.after_experts()
 
         if shared_experts_overlapping:
             assert self._shared_experts is not None
