@@ -20,18 +20,43 @@ In EP serving, every MoE layer runs at the speed of its most loaded GPU. **Perio
 
 ## 1. Why PCLB?
 
-All GPUs share a fixed physical layout of `LP = E/R + 2` slots per MoE layer inside one symmetric NVLink buffer: `E/R` **immutable home slots** (never moved; lock-free pull sources) plus **2 dynamic replica slots** updated asynchronously over NVLink with zero extra peak HBM (`Tensor.set_`).
+All GPUs share a fixed physical layout of `LP = E/R + 2` slots per MoE layer inside one symmetric NVLink buffer: `E/R` **immutable home slots** plus **2 dynamic replica slots** updated asynchronously over NVLink with zero extra peak HBM.
 
-### 2.1 Prefill: Exact-Batch Predict + Correct (Compute-Bound)
+### 2.1 Prefill: Predict + Correct
 
 Prefill is compute-bound and shifts expert hotspots across prompts every few steps. PCLB decouples **placement (*Predict*)** from **routing (*Correct*)** so a wrong forecast can never over-route tokens onto a busy GPU:
 
-1. **Correct (per MoE layer, on `main_stream`):** Before running MoE at layer `l`, PCLB counts the *exact* `topk_ids` of the current batch in shared memory and water-fills overflow tokens from overloaded GPUs onto whichever `≤ 16` live replicas are already resident on colder GPUs.
-   - **TP=8 (`pclb_route_tp`):** Every GPU sees the full batch locally and routes independently with deterministic Weyl hashing (`block_m = 128` GEMM tiles) — **0 cross-rank communication**.
-   - **DP=8 (`pclb_route_dp`):** GPUs write local histograms to an epoch-tagged NVLink peer board (200 ms timeout-safe), read all peers, and split overflow with **prefix-conserved integer quotas** (`floor(pa·M/H) - floor(pb·M/H)`) so total moved tokens equal `M` exactly.
-2. **Predict (once after the final MoE layer, on `copy_stream`):** One CTA per layer computes the consecutive-step histogram cosine similarity `cos θ` to gate both EMA decay (`ema ← γ·cos⁶θ·ema + h`) and swap cost (`max(floor, swap_cost·cos²θ)`). Steady traffic stays smooth and avoids thrashing; a domain/prompt shift collapses `cos⁶θ → 0`, flushing stale history and converging in **1 step**. An O(1) greedy pass then relieves the peak GPU (`≤ 4` swaps/layer, fanout `≤ 2`), scoring eviction victims by `L_rank + 2·flow` so idle slots (`flow = 0`) on cold GPUs are always claimed first.
-3. **Async Idle-SM Pull (hidden between steps):** Immediately after Predict, one batched kernel pulls newly placed weights from owners' immutable home rows over NVLink via streaming `int4` loads/stores (`0.44–0.88 ms` total across all layers). `main_stream` only waits for `copy_stream` before Layer 0 of the *next* step, hiding the entire pull 10×–32× inside the inter-step gap (LM head, sampling, scheduling, next attention).
+1. **Predict (after each chunk's final MoE layer, on `copy_stream`):** One CTA per layer computes the consecutive-chunk histogram cosine similarity $\cos\theta$ to gate both EMA decay and swap cost:
 
+$$
+\text{ema} \leftarrow \gamma \cos^{6}\theta \cdot \text{ema} + h
+$$
+
+$$
+\text{swap\_cost}_{\text{eff}} = \max\!\left(\text{floor},\; \text{swap\_cost} \cdot \cos^{2}\theta\right)
+$$
+
+Steady traffic stays smooth and avoids thrashing, while a domain/prompt shift collapses $\cos^{6}\theta \to 0$, flushing stale history to converge in **1 chunk**. An $O(1)$ greedy pass then picks new replicas to relieve the peak GPU ($\le 4$ swaps/layer, fanout $\le 2$), scoring eviction victims by:
+
+$$
+\text{score}_{\text{evict}} = L_{\text{rank}} + 2 \cdot \text{flow}
+$$
+
+so idle slots ($\text{flow} = 0$) on cold GPUs are always claimed first.
+
+2. **Async Idle-SM Pull (hidden between chunks):** Immediately after Predict, a single batched kernel pulls newly placed weights from owners' immutable home rows over NVLink via streaming `int4` loads/stores (`0.44–0.88 ms` total across all layers). The compute stream only synchronizes with `copy_stream` before Layer 0 of the *next* chunk, fully hiding the pull inside the **10×–32×** wider inter-chunk gap (LM head, sampling, scheduling, next attention).
+
+3. **Correct (per MoE layer on the next chunk):** Before running MoE at layer $l$, PCLB counts the *exact* `topk_ids` of the current chunk in shared memory and water-fills overflow tokens from overloaded GPUs onto whichever $\le 16$ predicted replicas are now resident on colder GPUs—ensuring forecast errors can never over-route tokens.
+   - **TP=8 (`pclb_route_tp`):** Every GPU sees the full batch locally and routes independently with deterministic Weyl hashing (`block_m = 128` GEMM tiles)—**0 cross-rank communication**.
+   - **DP=8 (`pclb_route_dp`):** GPUs write local histograms to an epoch-tagged NVLink peer board (`200 ms` timeout-safe), read all peers, and split overflow with **prefix-conserved integer quotas**:
+
+     $$
+     q = \left\lfloor \frac{p_a \cdot M}{H} \right\rfloor - \left\lfloor \frac{p_b \cdot M}{H} \right\rfloor
+     $$
+
+     so that the total moved tokens across all peers equal $M$ exactly.
+     
+     
 ### 2.2 Decode: Roofline Whole-Expert Rebalancing + Full CUDA Graph (HBM Weight-Bound)
 
 At small decode batch sizes (`B_global = 48–64`, `6–8` tokens/GPU on DP=8), MoE latency is often dominated by **streaming active expert weights from HBM** rather than FLOPs. Splitting a warm expert across two GPUs duplicates its HBM weight read (`2×` traffic — which is why uniform Round-Robin Oracle regresses by **+31%** on 57 MB `Inkling-FP8`). Moreover, decode executes inside `FULL_DECODE_ONLY` CUDA Graphs with zero host sync and zero graph recapture:
