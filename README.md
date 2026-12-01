@@ -22,19 +22,6 @@ In EP serving, every MoE layer runs at the speed of its most loaded GPU. **Perio
 
 PCLB separates *where replicas live* (**Predict**) from *how tokens are routed* (**Correct**), with a dedicated **Roofline-aware whole-expert path** for sustained low-batch decode.
 
-
-| Dimension | Static EP | Periodic EPLB | LPLB | **PCLB (Ours)** |
-| :--- | :---: | :---: | :---: | :---: |
-| **Adaptation latency** | Never | 256–2,048 steps | Per-step (linear solver) | **1 step** (Prefill) / **32–64 steps** (Decode) |
-| **Hot-path synchronization** | None | All-to-all weight shuffle | Host / solver overhead | **Pure GPU, 0 host sync, 0 NCCL** |
-| **Forecast-error sensitivity** | N/A | High (stale placement) | N/A | **Bounded** (live exact-batch *Correct*) |
-| **Low-batch Decode Roofline** | Optimal locality | Degrades (+5%–23%) | Heavy regression (+40%–69%) | **Whole-expert Roofline + Full CUDA Graph** |
-| **Extra weight memory** | `0` | Configurable | Extra LP slots | **Fixed `2` slots/rank** (`+4%–6%` MoE weights) |
-
----
-
-## 2. Architecture Overview
-
 ```mermaid
 flowchart LR
     subgraph P["Prefill Step (Every Step)"]
