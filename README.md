@@ -17,17 +17,11 @@
 
 In EP serving, every MoE layer runs at the speed of its most loaded GPU. **Periodic EPLB** rearranges experts every few hundred to few thousand steps from coarse historical averages—too slow to track per-batch domain shifts and prone to heavy migration stalls, while **static replication** wastes memory and breaks sparse weight locality on low-batch decode.
 
-PCLB separates *where replicas live* (**Predict**) from *how tokens are routed* (**Correct**), with a dedicated **Roofline-aware whole-expert path** for sustained low-batch decode.
-
-| Workload (`8× B200`, Exclusive) | Headline Result |
-| :--- | :--- |
-| **Prefill (`Inkling-FP8`, 32M × 3)** | **-99.0 s** vs Static EP (`1,896.3 s` vs `1,995.3 s`), closing **87.4%** of the PG-19 Oracle gap (**5.8×** more than EPLB) and **-18.1%** vs LPLB |
-| **Prefill (`DeepSeek-V4.1-Flash`, 32M × 3)** | Wins **3/3** suites (`252.1 s` vs Static `260.2 s`, LPLB `278.4 s`, EPLB `320.7 s`), outperforming Round-Robin Oracle on `NaturalMix` & `ProdGateway` |
-| **Decode (`Inkling-FP8`, `Hy-4`, `DS-V4.1`)** | Beats Static EP & old PCLB across all 3 models—including **-7.16 s** (`31.73 ms` D1) on `Inkling-FP8` where Round-Robin Oracle regresses **+31%** (`42.48 ms`) |
-
----
 
 ## 1. Why PCLB?
+
+PCLB separates *where replicas live* (**Predict**) from *how tokens are routed* (**Correct**), with a dedicated **Roofline-aware whole-expert path** for sustained low-batch decode.
+
 
 | Dimension | Static EP | Periodic EPLB | LPLB | **PCLB (Ours)** |
 | :--- | :---: | :---: | :---: | :---: |
