@@ -58,18 +58,31 @@ q = \left\lfloor \frac{p_a \cdot M}{H} \right\rfloor - \left\lfloor \frac{p_b \c
 ```
      
      
-### 2.2 Decode: Roofline Whole-Expert Rebalancing + Full CUDA Graph (HBM Weight-Bound)
+### 2.2 Decode: Whole-Expert Roofline Rebalancing + Full CUDA Graph (HBM Weight-Bound)
 
-At small decode batch sizes (`B_global = 48–64`, `6–8` tokens/GPU on DP=8), MoE latency is often dominated by **streaming active expert weights from HBM** rather than FLOPs. Splitting a warm expert across two GPUs duplicates its HBM weight read (`2×` traffic — which is why uniform Round-Robin Oracle regresses by **+31%** on 57 MB `Inkling-FP8`). Moreover, decode executes inside `FULL_DECODE_ONLY` CUDA Graphs with zero host sync and zero graph recapture:
+At small decode batches ($B_{\text{global}} = 48\text{–}64$, i.e., $6\text{–}8$ tokens/GPU on `DP=8`), MoE latency is often bounded by HBM weight reads rather than FLOPs. Splitting a warm expert across two GPUs duplicates its weight reads (**2× HBM traffic**, causing uniform Round-Robin Oracle to regress by **+31%** on 57 MB `Inkling-FP8`). Moreover, decode runs inside `FULL_DECODE_ONLY` CUDA Graphs with **zero host sync** and **zero graph recapture**.
 
-1. **Whole-expert conservation (no fractional split):** Instead of splitting an expert's tokens, PCLB moves **100%** of a chosen expert's tokens from its overloaded home GPU to a colder GPU's replica slot. The home GPU receives `0` tokens for that expert and skips loading its weights completely, keeping total HBM weight reads strictly `1×`.
-2. **Poisson-exact Roofline cost model:** Every `K = 32–64` steps (at the boundary between CUDA Graph replays), `pclb_plan_and_pull_decode` evaluates each expert with `cost_K(e) = g_e + K · w_act · (1 − exp(−g_e / K))`, balancing token load (`g_e`) against expected active-expert HBM weight reads (`w_act`). `decode_active_weight` scales directly with physical expert slot size: `0` for `DeepSeek-V4.1` (`18.8 MB` NVFP4, token-load bound), `25–35` for `Hy-4` (`36.3 MB` FP8, hybrid), and `100` for `Inkling-FP8` (`57.0 MB` FP8, HBM weight-BW bound).
-3. **Topology-split Full CUDA Graph routing:**
-   - **TP=8 (`Inkling-FP8`):** Every rank holds the full global batch locally. Inside the CUDA Graph, `pclb_route_tp_decode_kernel` (`4.17 µs/L`, `REG:32, STACK:0`, **0 NVLink**) runs live 1-CTA SMEM whole-expert Roofline balancing over `cur_all[l]` on every step—staying immune to ~957 interleaved prefills that starve static LUTs.
-   - **DP=8 (`Hy-4`, `DS-V4.1`):** Real `8× B200` ablations showed per-layer NVLink barriers inside DP decode cost `+0.80 ms/step`. DP decode therefore stays **zero-barrier** in-graph (`pclb_route_home_count`, `1.54–1.59 µs/L`), looking up a fixed-address `decode_lut[l][e]` while accumulating per-expert counts.
-4. **In-place boundary refresh & P→D eviction guard:** Every `K` steps between graph replays, `pclb_plan_and_pull_decode` pulls updated whole-expert weights over NVLink and updates `cur_all` and `decode_lut` **in place** at fixed tensor addresses (**0 graph recapture**). On `Prefill → Decode` transitions, a zero-host-sync guard preserves surviving decode replicas across single-request arrivals, and snaps immediately if prefill evicted `≥ 2` decode replicas during a domain shift.
+1. **Whole-Expert Conservation (No Splitting):** Instead of splitting tokens across replicas, PCLB routes **100%** of a chosen expert's tokens from its overloaded home GPU to a colder GPU's replica. The home GPU receives `0` tokens for that expert and skips loading its weights, keeping total HBM weight reads strictly **1×**.
 
----
+2. **Poisson-Exact Roofline Cost Model:** Every $K = 32\text{–}64$ steps (between CUDA Graph replays), `pclb_plan_and_pull_decode` scores each expert by combining token load ($g_e$) and expected active-expert weight reads ($w_{\text{act}}$):
+
+```math
+\text{cost}_K(e) = g_e + K \cdot w_{\text{act}} \cdot \left(1 - e^{-g_e / K}\right)
+```
+
+Here $w_{\text{act}}$ (`decode_active_weight`) scales with physical expert size:
+
+| Model | Expert Slot Size | Bottleneck Regime | $w_{\text{act}}$ |
+| :--- | :---: | :--- | :---: |
+| **DeepSeek-V4.1** | `18.8 MB` (NVFP4) | Token-load bound | `0` |
+| **Hy-4** | `36.3 MB` (FP8) | Hybrid | `25–35` |
+| **Inkling-FP8** | `57.0 MB` (FP8) | HBM weight-BW bound | `100` |
+
+3. **Topology-Split In-Graph Routing:**
+   - **TP=8 (`Inkling-FP8`):** Every GPU sees the full batch locally. Inside the graph, `pclb_route_tp_decode_kernel` (`4.17 µs/layer`, 0 NVLink) runs live 1-CTA SMEM whole-expert balancing over `cur_all[l]` every step—staying immune to interleaved prefills.
+   - **DP=8 (`Hy-4`, `DS-V4.1`):** Per-layer NVLink barriers cost `+0.80 ms/step` on 8× B200. DP decode therefore stays **zero-barrier** in-graph (`pclb_route_home_count`, `1.54–1.59 µs/layer`), doing a fixed-address `decode_lut[l][e]` lookup while counting hits.
+
+4. **In-Place Refresh & Prefill→Decode Guard:** Between graph replays every $K$ steps, `pclb_plan_and_pull_decode` pulls new weights over NVLink and updates `cur_all` and `decode_lut` **in place** at fixed tensor addresses (`0` graph recapture). On Prefill → Decode transitions, a zero-host-sync guard preserves surviving replicas across single-request arrivals, and refreshes immediately if prefill evicted $\ge 2$ decode replicas during a domain shift.
   ```bash
   pytest tests/kernels/moe/test_pclb_ops.py \
          tests/distributed/test_eplb_pclb.py \
