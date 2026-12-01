@@ -9,8 +9,6 @@
 [![Engine](https://img.shields.io/badge/Engine-vLLM%20V1-blueviolet?style=flat-square)](https://github.com/vllm-project/vllm)
 [![CUDA Graphs](https://img.shields.io/badge/Decode-Full%20CUDA%20Graph%20Safe-brightgreen?style=flat-square)](#33-decode-step-roofline-aware-whole-expert-rebalancing)
 
-**Zero host sync · Zero NCCL on the hot path · `STACK: 0 / LOCAL: 0` SM100 kernels · 100% Full CUDA Graph Decode**
-
 </div>
 
 ---
