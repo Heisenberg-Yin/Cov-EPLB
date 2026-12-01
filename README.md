@@ -13,11 +13,11 @@
 
 ---
 
-**PCLB** (`--enable-eplb --eplb-config '{"mode":"pclb"}'`) is an online Expert-Parallel (EP) load balancer for Mixture-of-Experts (MoE) inference in vLLM.
+**PCLB** (`--enable-eplb --eplb-config '{"mode":"pclb"}'`) is an online Expert-Parallel (EP) load balancer for Mixture-of-Experts (MoE) trining and inference in vLLM.
 
-In EP serving, every MoE layer runs at the speed of its most loaded GPU. **Periodic EPLB** rearranges experts every few hundred to few thousand steps from coarse historical averages—too slow to track per-batch domain shifts and prone to heavy migration stalls—while **static replication** wastes memory and breaks sparse weight locality on low-batch decode.
+In EP serving, every MoE layer runs at the speed of its most loaded GPU. **Periodic EPLB** rearranges experts every few hundred to few thousand steps from coarse historical averages—too slow to track per-batch domain shifts and prone to heavy migration stalls, while **static replication** wastes memory and breaks sparse weight locality on low-batch decode.
 
-PCLB reserves just **two dynamic replica slots per EP rank** (`LP = E / R + 2`) and separates *where replicas live* (**Predict**) from *how tokens are routed* (**Correct**), with a dedicated **Roofline-aware whole-expert path** for sustained low-batch decode.
+PCLB separates *where replicas live* (**Predict**) from *how tokens are routed* (**Correct**), with a dedicated **Roofline-aware whole-expert path** for sustained low-batch decode.
 
 | Workload (`8× B200`, Exclusive) | Headline Result |
 | :--- | :--- |
