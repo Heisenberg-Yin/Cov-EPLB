@@ -2,89 +2,86 @@
 
 # vLLM-PCLB
 
-### Predict-and-Correct Dynamic Expert-Parallel Load Balancing for MoE Serving
+### Predict-and-Correct Dynamic Expert-Parallel Load Balancing for MoE LLM
 
-[![Platform](https://img.shields.io/badge/Platform-NVIDIA%20Blackwell%20(SM100)-76B900?style=flat-square&logo=nvidia)](https://developer.nvidia.com/)
-[![CUDA](https://img.shields.io/badge/CUDA-12.9%2B-0071C5?style=flat-square)](https://developer.nvidia.com/cuda-toolkit)
-[![Engine](https://img.shields.io/badge/Engine-vLLM%20V1-blueviolet?style=flat-square)](https://github.com/vllm-project/vllm)
-[![CUDA Graphs](https://img.shields.io/badge/Decode-Full%20CUDA%20Graph%20Safe-brightgreen?style=flat-square)](#33-decode-step-roofline-aware-whole-expert-rebalancing)
+[![vLLM](https://img.shields.io/badge/vLLM-PR%20%2371797-blueviolet?style=flat-square)](https://github.com/vllm-project/vllm/pull/71797)
 
 </div>
 
 ---
 
-**PCLB** (`--enable-eplb --eplb-config '{"mode":"pclb"}'`) is an online Expert-Parallel (EP) load balancer for Mixture-of-Experts (MoE) trining and inference in vLLM.
+> **Latest Code:** All PCLB runtime, CUDA kernels, tests, and vLLM integration have moved upstream to **[vllm-project/vllm#71797](https://github.com/vllm-project/vllm/pull/71797)** (with companion prefill-token-aware DP load balancing in **[vllm-project/vllm#72218](https://github.com/vllm-project/vllm/pull/72218)**).
+>
+> This repository hosts only the reproducible **benchmark dataset generation pipeline** for the real-corpus long-context prefill suites (`C1`, `C2`, `C3`).
 
-In EP serving, every MoE layer runs at the speed of its most loaded GPU. **Periodic EPLB** rearranges experts every few hundred to few thousand steps from coarse historical averages—too slow to track per-batch domain shifts and prone to heavy migration stalls, while **static replication** wastes memory and breaks sparse weight locality on low-batch decode.
+## Generating the Benchmark Datasets
 
+All three suites (`C1`, `C2`, `C3`) are constructed from **100% genuine single documents** drawn from four public HuggingFace corpora—with zero fake mid-document EOS tokens, zero cross-document concatenation, and zero token repetition padding.
 
-## 1. Why PCLB?
+### 1. Install Dependencies
 
-All GPUs share a fixed physical layout of `LP = E/R + 2` slots per MoE layer inside one symmetric NVLink buffer: `E/R` **immutable home slots** plus **2 dynamic replica slots** updated asynchronously over NVLink with zero extra peak HBM.
-
-### 1. Predict (after each chunk's final MoE layer, on `copy_stream`)
-
-One CTA per layer computes the consecutive-chunk histogram cosine similarity $\cos\theta$ to gate both EMA decay and swap cost:
-
-```math
-\text{ema} \leftarrow \gamma \cos^{6}\theta \cdot \text{ema} + h
+```bash
+pip install numpy pyarrow transformers huggingface_hub
 ```
 
-```math
-\text{swap\_cost}_{\text{eff}} = \max\left(\text{floor},\ \text{swap\_cost} \cdot \cos^{2}\theta\right)
+### 2. Download Public Source Corpora
+
+```bash
+# allenai/WildChat-1M is gated on HuggingFace: accept its terms first and export HF_TOKEN.
+export HF_TOKEN=<your_huggingface_token>
+
+python3 datasets/download_raw_corpora.py --raw-dir ./data/raw
 ```
 
-Steady traffic stays smooth and avoids thrashing, while a domain/prompt shift collapses $\cos^{6}\theta \to 0$, flushing stale history to converge in **1 chunk**. An $O(1)$ greedy pass then picks new replicas to relieve the peak GPU ($\le 4$ swaps/layer, fanout $\le 2$), scoring eviction victims by:
+This fetches the exact four source shards (~725 MB total):
 
-```math
-\text{score}_{\text{evict}} = L_{\text{rank}} + 2 \cdot \text{flow}
+| Local File | HuggingFace Dataset | Domains | Natural Length |
+| :--- | :--- | :--- | :---: |
+| `pg19_train0.parquet` | [`emozilla/pg19`](https://huggingface.co/datasets/emozilla/pg19) | `book` (Project Gutenberg) | `32K – 128K` |
+| `longbench_v2.json` | [`THUDM/LongBench-v2`](https://huggingface.co/datasets/THUDM/LongBench-v2) | `code`, `single_qa`, `multi_qa`, `struct`, `icl`, `dialogue` | `32K – 128K` |
+| `openr1_math0.parquet` | [`open-r1/OpenR1-Math-220k`](https://huggingface.co/datasets/open-r1/OpenR1-Math-220k) | `math` (problem + CoT) | `4K – 24K` |
+| `wildchat0.parquet` | [`allenai/WildChat-1M`](https://huggingface.co/datasets/allenai/WildChat-1M) | `chat` (multi-turn) | `2K – 16K` |
+
+### 3. Build Tokenized `C1` / `C2` / `C3` Suites
+
+**Single-tokenizer build** (emits `uint32` token binaries + `manifest_pd_natural_v3.json`):
+
+```bash
+python3 datasets/build_pclb_datasets.py \
+  --raw-dir ./data/raw \
+  --out-dir ./data/pclb_v3 \
+  --tokenizer /path/to/primary-model-or-hf-id \
+  --export-jsonl
 ```
 
-so idle slots ($\text{flow} = 0$) on cold GPUs are always claimed first.
+**Dual-tokenizer common-prefix build** (keeps identical per-request token lengths across two models without repetition padding, e.g., DeepSeek-V4.1-Flash + Inkling-FP8):
 
-### 2. Async Idle-SM Pull (hidden between chunks)
-
-Immediately after Predict, a single batched kernel pulls newly placed weights from owners' immutable home rows over NVLink via streaming `int4` loads/stores (`0.44–0.88 ms` total across all layers). The compute stream only synchronizes with `copy_stream` before Layer 0 of the *next* chunk, fully hiding the pull inside the **10×–32×** wider inter-chunk gap (LM head, sampling, scheduling, next attention).
-
-### 3. Correct (per MoE layer on the next chunk)
-
-Before running MoE at layer $l$, PCLB counts the *exact* `topk_ids` of the current chunk in shared memory and water-fills overflow tokens from overloaded GPUs onto whichever $\le 16$ predicted replicas are now resident on colder GPUs—ensuring forecast errors can never over-route tokens.
-
-- **TP=8 (`pclb_route_tp`):** Every GPU sees the full batch locally and routes independently with deterministic Weyl hashing (`block_m = 128` GEMM tiles)—**0 cross-rank communication**.
-- **DP=8 (`pclb_route_dp`):** GPUs write local histograms to an epoch-tagged NVLink peer board (`200 ms` timeout-safe), read all peers, and split overflow with **prefix-conserved integer quotas** so that total moved tokens equal $M$ exactly:
-
-```math
-q = \left\lfloor \frac{p_a \cdot M}{H} \right\rfloor - \left\lfloor \frac{p_b \cdot M}{H} \right\rfloor
-```
-     
-     
-### 2.2 Decode: Whole-Expert Roofline Rebalancing + Full CUDA Graph (HBM Weight-Bound)
-
-At small decode batches ($B_{\text{global}} = 48\text{–}64$, i.e., $6\text{–}8$ tokens/GPU on `DP=8`), MoE latency is often bounded by HBM weight reads rather than FLOPs. Splitting a warm expert across two GPUs duplicates its weight reads (**2× HBM traffic**, causing uniform Round-Robin Oracle to regress by **+31%** on 57 MB `Inkling-FP8`). Moreover, decode runs inside `FULL_DECODE_ONLY` CUDA Graphs with **zero host sync** and **zero graph recapture**.
-
-1. **Whole-Expert Conservation (No Splitting):** Instead of splitting tokens across replicas, PCLB routes **100%** of a chosen expert's tokens from its overloaded home GPU to a colder GPU's replica. The home GPU receives `0` tokens for that expert and skips loading its weights, keeping total HBM weight reads strictly **1×**.
-
-2. **Poisson-Exact Roofline Cost Model:** Every $K = 32\text{–}64$ steps (between CUDA Graph replays), `pclb_plan_and_pull_decode` scores each expert by combining token load ($g_e$) and expected active-expert weight reads ($w_{\text{act}}$):
-
-```math
-\text{cost}_K(e) = g_e + K \cdot w_{\text{act}} \cdot \left(1 - e^{-g_e / K}\right)
+```bash
+python3 datasets/build_pclb_datasets.py \
+  --raw-dir ./data/raw \
+  --out-dir ./data/pclb_v3 \
+  --tokenizer /path/to/primary-model \
+  --secondary-tokenizer /path/to/secondary-model \
+  --num-ranks 8 \
+  --export-jsonl
 ```
 
-Here $w_{\text{act}}$ (`decode_active_weight`) scales with physical expert size:
+### 4. Generated Suites & Output Layout
 
-| Model | Expert Slot Size | Bottleneck Regime | $w_{\text{act}}$ |
-| :--- | :---: | :--- | :---: |
-| **DeepSeek-V4.1** | `18.8 MB` (NVFP4) | Token-load bound | `0` |
-| **Hy-4** | `36.3 MB` (FP8) | Hybrid | `25–35` |
-| **Inkling-FP8** | `57.0 MB` (FP8) | HBM weight-BW bound | `100` |
+Each run deterministically produces both **16M** (fast ablation, exact prefix of 32M) and **32M** (official evaluation) suites using fixed seeds (`20261129` for `C2`, `20261131` for `C3`):
 
-3. **Topology-Split In-Graph Routing:**
-   - **TP=8 (`Inkling-FP8`):** Every GPU sees the full batch locally. Inside the graph, `pclb_route_tp_decode_kernel` (`4.17 µs/layer`, 0 NVLink) runs live 1-CTA SMEM whole-expert balancing over `cur_all[l]` every step—staying immune to interleaved prefills.
-   - **DP=8 (`Hy-4`, `DS-V4.1`):** Per-layer NVLink barriers cost `+0.80 ms/step` on 8× B200. DP decode therefore stays **zero-barrier** in-graph (`pclb_route_home_count`, `1.54–1.59 µs/layer`), doing a fixed-address `decode_lut[l][e]` lookup while counting hits.
+| Suite | Scale | Requests | Prompt Length (`min / med / max`) | Domains | Pipeline Depth |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `C1_PG19_Long64K` | 16M / 32M | 256 / 512 | `64K / 64K / 64K` | 1 (`book`, unique books) | 2 |
+| `C2_LongBench_NaturalMix` | 16M / 32M | ~161 / ~328 | `32K / ~120K / 128K` | 7 (LongBench-v2 + disjoint PG-19) | 2 |
+| `C3_ProdGateway_Shift` | 16M / 32M | ~794 / ~1582 | `2K / ~6K / 128K` | 9 (~75% long + ~25% Math/Chat, 2.1M-tok drift) | 4 |
 
-4. **In-Place Refresh & Prefill→Decode Guard:** Between graph replays every $K$ steps, `pclb_plan_and_pull_decode` pulls new weights over NVLink and updates `cur_all` and `decode_lut` **in place** at fixed tensor addresses (`0` graph recapture). On Prefill → Decode transitions, a zero-host-sync guard preserves surviving replicas across single-request arrivals, and refreshes immediately if prefill evicted $\ge 2$ decode replicas during a domain shift.
-  ```bash
-  pytest tests/kernels/moe/test_pclb_ops.py \
-         tests/distributed/test_eplb_pclb.py \
-         tests/distributed/test_eplb_utils.py
-  ```
+Output structure under `--out-dir`:
+
+```text
+data/pclb_v3/
+├── manifest_pd_natural_v3.json   # Rank-balanced request manifests for all 6 suites
+├── tokens_v3/                    # Packed uint32 little-endian token arrays + .docs.json spans
+├── tok_cache/secondary/          # (Optional) Per-suite secondary-tokenizer caches
+└── jsonl/                        # (Optional, --export-jsonl) Flat prompt_token_ids JSONL per suite
+```
