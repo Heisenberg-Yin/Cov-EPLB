@@ -10,7 +10,8 @@
 
 ---
 
-> **Latest Code:** All PCLB runtime, CUDA kernels, tests, and vLLM integration have moved upstream to **[vllm-project/vllm#71797](https://github.com/vllm-project/vllm/pull/71797)** (with companion prefill-token-aware DP load balancing in **[vllm-project/vllm#72218](https://github.com/vllm-project/vllm/pull/72218)**).
+> **Latest Code:** All PCLB runtime, CUDA kernels, tests, and vLLM integration have moved upstream to **[vllm-project/vllm#71797](https://github.com/vllm-project/vllm/pull/71797)**.
+> 
 >
 > This repository hosts only the reproducible **benchmark dataset generation pipeline** for the real-corpus long-context prefill suites (`C1`, `C2`, `C3`).
 
