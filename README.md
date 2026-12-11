@@ -1,6 +1,6 @@
 <div align="center">
 
-# vLLM-PCLB
+# Cov-EPLB
 
 ### Predict-and-Correct Dynamic Expert-Parallel Load Balancing for MoE LLM
 
