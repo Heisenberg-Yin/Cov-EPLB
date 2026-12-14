@@ -4,15 +4,13 @@
 
 ### Covariance-Aware Expert-Parallel Load Balancing for MoE LLM
 
-[![vLLM PR #73053](https://img.shields.io/badge/vLLM-PR%20%2373053%20(Init%20Disperse)-blueviolet?style=flat-square)](https://github.com/vllm-project/vllm/pull/73053)
-[![vLLM PR #73582](https://img.shields.io/badge/vLLM-PR%20%2373582%20(Cov--EPLB)-blue?style=flat-square)](https://github.com/vllm-project/vllm/pull/73582)
 [![vLLM PR #71797](https://img.shields.io/badge/vLLM-PR%20%2371797%20(Original)-lightgrey?style=flat-square)](https://github.com/vllm-project/vllm/pull/71797)
 
 </div>
 
 ---
 
-> **Latest Code:** All Cov-EPLB runtime, 0-SM packed migration, tests, and vLLM integration have moved upstream to **[vllm-project/vllm#73053](https://github.com/vllm-project/vllm/pull/73053)** (PR1: zero-data load-time dispersion) and **[vllm-project/vllm#73582](https://github.com/vllm-project/vllm/pull/73582)** (PR2: online covariance-aware dynamic swapping), split from **[#71797](https://github.com/vllm-project/vllm/pull/71797)**.
+> **Latest Code:** **[vllm-project/vllm#73053](https://github.com/vllm-project/vllm/pull/73053)** (PR1: load-time dispersion) and **[vllm-project/vllm#73582](https://github.com/vllm-project/vllm/pull/73582)** (PR2: online covariance-aware dynamic swapping), split from **[#71797](https://github.com/vllm-project/vllm/pull/71797)**.
 >
 > This repository hosts the reproducible **benchmark dataset generation pipeline** for both the real-corpus long-context **Prefill suites (`C1`, `C2`, `C3`)** and the **high-concurrency PD-disaggregated Decode suite (`D_Shift_B768_4k8k`)**.
 
